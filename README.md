@@ -98,7 +98,7 @@ intended for evaluation or development on a trusted machine; use the systemd/Pos
 persistent server.
 
 ```bash
-git clone https://github.com/YOUR_GITHUB_OWNER/YOUR_REPOSITORY.git contrololt
+git clone https://github.com/madskid/contrololt.git contrololt
 cd contrololt
 python3 -m venv .venv
 source .venv/bin/activate
