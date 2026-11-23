@@ -35,6 +35,7 @@ class Profile:
     detail_cmd: str = "show gpon onu detail-info {onu_if}"
     atten_cmd: str = "show pon power attenuation {onu_if}"
     cfg_cmds: tuple = ("show running-config interface {onu_if}", "show onu running config {onu_if}")   # {vport_if} is available.
+    olt_cfg_cmd: str = "show running-config interface {olt_if}"
     sw_cmds: tuple = ("show gpon remote-onu equip {onu_if}", "show gpon onu detail-info {onu_if}")
     traffic_cmds: tuple = ("show interface {onu_if}",)
     save_cmd: str = "write"
@@ -44,7 +45,7 @@ class Profile:
     optical_cmd: str = "show interface optical-module-info {port}"
     diag_cmds: tuple = ("show system-group", "show temperature", "show fan", "show processor", "show memory")
     uncfg_cmd: str = "show gpon onu uncfg"
-    uncfg_cmd_alt: str = ""                     # Try if the primary command is rejected or returns no rows.
+    uncfg_cmd_alt: str = ""                     # Try only if the primary command is rejected.
     mac_cmd: str = "show mac gpon onu {onu_if}"
     onu_type_cmd: str = "show onu-type gpon"
     # --- SNMP (tabel berindeks ifIndex.onuId) ---
@@ -62,6 +63,8 @@ class Profile:
     reg_encrypt: str = "encrypt 1 enable downstream"
     reg_hybrid: str = "switchport mode hybrid vport 1"                # Empty = not sent.
     reg_service_port: str = "service-port 1 vport 1 user-vlan {vlan} vlan {vlan}"
+    reg_service_port_description: str = ""
+    reg_vport_qos: str = ""
     reg_service: str = "service {svc} gemport 1 vlan {vlan}"          # `service` line in pon-onu-mng.
     reg_eth_bridge: str = "vlan port eth_0/{i} mode hybrid def-vlan {vlan}"
     reg_veip_bridge: str = "vlan port veip_1 mode hybrid"
@@ -71,6 +74,7 @@ class Profile:
     reg_routing_vlan_keyword: str = "vlan"
     reg_routing_service: str = ""
     reg_pppoe_wan: str = ""
+    reg_pppoe_service: str = ""
     pppoe_vlan_profile: str = "PPPoE"
     vlan_db: bool = True                        # True = buat VLAN lewat `vlan database`
     tcont_list_cmd: str = "show gpon profile tcont"       # List T-CONT/traffic profiles (checked before registration).
@@ -79,7 +83,15 @@ class Profile:
 
 PROFILES = {
     # C300 / C320: gpon-olt_1/2/3  gpon-onu_1/2/3:4
-    "legacy": Profile(olt_if="gpon-olt_{shelf}/{slot}/{pon}", onu_if="gpon-onu_{shelf}/{slot}/{pon}:{onu}"),
+    "legacy": Profile(
+        olt_if="gpon-olt_{shelf}/{slot}/{pon}",
+        onu_if="gpon-onu_{shelf}/{slot}/{pon}:{onu}",
+        reg_dl_limit="gemport 1 traffic-limit upstream {ul} downstream {dl}",
+        reg_service_port_description="service-port 1 description {name}",
+        reg_routing_service="service {svc} gemport 1 vlan {vlan}",
+        reg_pppoe_wan="wan-ip 1 mode pppoe username {user} password {pw} vlan-profile VLAN-{vlan}",
+        reg_pppoe_service="host 1",
+    ),
     # C600 / C620 / C650: gpon_olt-1/2/3  gpon_onu-1/2/3:4
     # Syntax follows the "ZXA10 C600/C650/C680 Initial configuration" (R1.0) guide: service-port is under the vport interface,
     # T-CONT/GEM port have no names, `service HSI gemport 1 cos 0 vlan N`, `vlan port eth_0/1 mode tag vlan N pri 0`,
@@ -89,15 +101,19 @@ PROFILES = {
                     vport_if="vport-{shelf}/{slot}/{pon}.{onu}:{vport}",
                     uncfg_cmd="show pon onu uncfg", uncfg_cmd_alt="show gpon onu uncfg",
                     cfg_cmds=("show running-config-interface {onu_if}", "show running-config-interface {vport_if}"),
+                    olt_cfg_cmd="show running-config-interface {olt_if}",
                     mac_cmd="show mac interface {vport_if}",
                     oid_state="", oid_rx="", oid_olt_rx="",
                     reg_tcont="tcont 1 profile {ul}", reg_gemport="gemport 1 tcont 1", reg_dl_limit="", reg_hybrid="",
                     reg_service_port="service-port 1 user-vlan {vlan} vlan {vlan}",
+                    reg_service_port_description="service-port 1 description apip",
+                    reg_vport_qos="qos traffic-policy {dl} direction egress",
                     reg_service="service {svc} gemport 1 cos 0 vlan {vlan}",
                     reg_eth_bridge="vlan port eth_0/{i} mode tag vlan {vlan} pri 0", reg_routing_filter="vid-filter",
                     reg_routing_priority_keyword="priority", reg_routing_vlan_keyword="vid",
                     reg_routing_service="service {svc} gemport 1 vlan {vlan}",
                     reg_pppoe_wan="wan-ip ipv4 mode pppoe username {user} password {pw} vlan-profile {vlan_profile} host 1",
+                    reg_pppoe_service="wan 1 service internet host 1",
                     vlan_db=False),
 }
 
@@ -179,6 +195,10 @@ def olt_if(conn: OltConn, shelf: int, slot: int, pon: int) -> str:
     return conn.profile.olt_if.format(shelf=shelf, slot=slot, pon=pon)
 
 
+def olt_config_command(conn: OltConn, shelf: int, slot: int, pon: int) -> str:
+    return conn.profile.olt_cfg_cmd.format(olt_if=olt_if(conn, shelf, slot, pon))
+
+
 def onu_if(conn: OltConn, key: Key) -> str:
     shelf, slot, pon, onu = key
     return conn.profile.onu_if.format(shelf=shelf, slot=slot, pon=pon, onu=onu)
@@ -211,10 +231,12 @@ class LinkRegistry:
     def __init__(self) -> None:
         self._links: dict[tuple[int, str], _Link] = {}
         self._sem: asyncio.Semaphore | None = None
+        self._interactive: dict[int, int] = {}
 
     def reset(self) -> None:
         self._links.clear()
         self._sem = None
+        self._interactive.clear()
 
     def _semaphore(self) -> asyncio.Semaphore:
         if self._sem is None:
@@ -222,8 +244,23 @@ class LinkRegistry:
         return self._sem
 
     @asynccontextmanager
+    async def interactive(self, olt_id: int):
+        self._interactive[olt_id] = self._interactive.get(olt_id, 0) + 1
+        try:
+            yield
+        finally:
+            remaining = self._interactive[olt_id] - 1
+            if remaining:
+                self._interactive[olt_id] = remaining
+            else:
+                self._interactive.pop(olt_id, None)
+
+    def interactive_pending(self, olt_id: int) -> bool:
+        return self._interactive.get(olt_id, 0) > 0
+
+    @asynccontextmanager
     async def session(self, conn: OltConn, wait: float = 60,
-                      lane: Literal["config", "poll", "check", "sync"] = "config"):
+                      lane: Literal["config", "poll", "check", "sync", "status", "unconfigured"] = "config"):
         link = self._links.setdefault((conn.id, lane), _Link())
         try:
             await asyncio.wait_for(link.lock.acquire(), wait)
@@ -255,7 +292,7 @@ class LinkRegistry:
 
     @asynccontextmanager
     async def fresh_session(self, conn: OltConn, wait: float = 60,
-                            lane: Literal["config", "poll", "check", "sync"] = "check"):
+                            lane: Literal["config", "poll", "check", "sync", "optics", "diagnostic"] = "check"):
         """Open a one-off Telnet connection, serialized with other work in the selected lane."""
         link = self._links.setdefault((conn.id, lane), _Link())
         try:
@@ -444,6 +481,11 @@ async def poll_snmp(conn: OltConn) -> tuple[dict[Key, tuple[str, str]], dict[Key
     rows = await snmp.walk(prof.oid_state)
     if not rows:
         raise SnmpError("ONU status table is empty -- the profile OID may not match")
+    rx_oids = [prof.oid_rx]
+    if prof.oid_olt_rx:
+        rx_oids.append(prof.oid_olt_rx)
+    rx_tables = await asyncio.gather(*(snmp.walk(oid) for oid in rx_oids), return_exceptions=True)
+
     states, unmapped = {}, 0
     for suffix, val in rows.items():
         key = _snmp_key(suffix, ifmap)
@@ -456,19 +498,21 @@ async def poll_snmp(conn: OltConn) -> tuple[dict[Key, tuple[str, str]], dict[Key
     if unmapped:
         _IFMAP.pop(conn.id, None)  # ifIndex map may be stale; walk again on the next poll.
     rx: dict[Key, tuple] = {}
-    try:
-        onu_rx = await snmp.walk(prof.oid_rx)
-        olt_rx = await snmp.walk(prof.oid_olt_rx) if prof.oid_olt_rx else {}
-        for suffix, val in onu_rx.items():
+    for index, table in enumerate(rx_tables):
+        if isinstance(table, BaseException):
+            log.info("SNMP signal levels unavailable on %s for %s: %s",
+                     conn.name, rx_oids[index], table)
+            continue
+        is_olt_rx = index == 1
+        for suffix, val in table.items():
             key = _snmp_key(suffix, ifmap)
             if key:
-                rx[key] = (_rx_dbm(val, prof), None)
-        for suffix, val in olt_rx.items():
-            key = _snmp_key(suffix, ifmap)
-            if key:
-                rx[key] = (rx.get(key, (None, None))[0], _rx_dbm(val, prof))
-    except SnmpError as exc:
-        log.info("SNMP signal levels unavailable on %s: %s", conn.name, exc)
+                previous_onu_rx, previous_olt_rx = rx.get(key, (None, None))
+                value = _rx_dbm(val, prof)
+                rx[key] = (
+                    previous_onu_rx if is_olt_rx else value,
+                    value if is_olt_rx else previous_olt_rx,
+                )
     return states, rx
 
 
@@ -495,6 +539,23 @@ async def poll_cli_states(conn: OltConn, ports: list[tuple] | None = None) -> di
     return {k: (P.phase_to_status(v), v) for k, v in raw.items()}
 
 
+async def live_poll_cli_states(conn: OltConn, ports: list[tuple] | None = None) -> dict[Key, tuple[str, str]]:
+    """Open a one-off Telnet session for an explicit live status refresh."""
+    prof = conn.profile
+    async with links.fresh_session(conn, wait=20, lane="check") as cli:
+        r = await cli.run(prof.state_cmd, overall=180, idle=30)
+        raw = P.parse_onu_state(r.text) if r.complete and not r.error else {}
+        if not raw and ports:
+            for shelf, slot, pon in ports:
+                rp = await cli.run(prof.state_cmd_port.format(olt_if=olt_if(conn, shelf, slot, pon)),
+                                   overall=60, idle=20)
+                if rp.complete and not rp.error:
+                    raw.update(P.parse_onu_state(rp.text))
+    if not raw and r.error:
+        raise TelnetError("ONU state command was rejected: " + r.text[:100])
+    return {k: (P.phase_to_status(v), v) for k, v in raw.items()}
+
+
 async def poll_cli_rx(conn: OltConn, ports: list[tuple]) -> dict[Key, tuple]:
     prof, out = conn.profile, {}
     async with links.session(conn, wait=60, lane="poll") as cli:
@@ -505,29 +566,160 @@ async def poll_cli_rx(conn: OltConn, ports: list[tuple]) -> dict[Key, tuple]:
     return out
 
 
+async def live_poll_cli_rx(conn: OltConn, ports: list[tuple]) -> dict[Key, tuple]:
+    """Open a one-off Telnet session for an explicit Diagnostic filter refresh."""
+    prof, out = conn.profile, {}
+    async with links.fresh_session(conn, wait=20, lane="check") as cli:
+        for shelf, slot, pon in ports:
+            r = await cli.run(prof.rx_cmd_port.format(olt_if=olt_if(conn, shelf, slot, pon)),
+                              overall=60, idle=20)
+            if not r.error:
+                out.update({k: (v, None) for k, v in P.parse_onu_rx_list(r.text).items()})
+    return out
+
+
+async def live_poll_cli_batch(
+    conn: OltConn, ports: list[tuple]
+) -> tuple[dict[Key, tuple[str, str]], dict[Key, tuple[float | None, float | None]]]:
+    """Refresh status and ONU receive power with two commands per PON in one fresh session."""
+    prof, states, rx = conn.profile, {}, {}
+    async with links.fresh_session(conn, wait=20, lane="optics") as cli:
+        for shelf, slot, pon in ports:
+            olt_interface = olt_if(conn, shelf, slot, pon)
+            state_result = await cli.run(
+                prof.state_cmd_port.format(olt_if=olt_interface), overall=20, idle=8
+            )
+            if not state_result.complete:
+                raise TelnetError(f"ONU state read timed out for PON {olt_interface}")
+            if not state_result.error:
+                states.update({
+                    key: (P.phase_to_status(phase), phase)
+                    for key, phase in P.parse_onu_state(state_result.text).items()
+                })
+
+            rx_result = await cli.run(
+                prof.rx_cmd_port.format(olt_if=olt_interface), overall=20, idle=8
+            )
+            if not rx_result.complete:
+                raise TelnetError(f"ONU RX read timed out for PON {olt_interface}")
+            if rx_result.error:
+                raise TelnetError(f"ONU RX command was rejected for PON {olt_interface}")
+            rx.update({
+                key: (value, None)
+                for key, value in P.parse_onu_rx_list(rx_result.text).items()
+            })
+    return states, rx
+
+
+async def live_poll_cli_optics(conn: OltConn, onus: list[Key]) -> dict[Key, dict[str, float]]:
+    """Read real ONU/OLT RX values from each ONU attenuation command in a fresh Telnet session."""
+    prof, out = conn.profile, {}
+    async with links.fresh_session(conn, wait=20, lane="optics") as cli:
+        for key in onus:
+            command = prof.atten_cmd.format(**onu_command_format(conn, key))
+            result = await cli.run(command, overall=30, idle=15)
+            if not result.complete or result.error:
+                continue
+            optical = P.parse_power_attenuation(result.text)
+            values = {name: optical[name] for name in ("olt_rx", "onu_rx") if optical[name] is not None}
+            if values:
+                out[key] = values
+    return out
+
+
+async def live_poll_cli_port(conn: OltConn, ports: list[tuple], onus: list[Key]
+                             ) -> tuple[dict[Key, tuple[str, str]], dict[Key, dict[str, float]]]:
+    """Refresh only selected PONs in one fresh Telnet session."""
+    prof, states, optics = conn.profile, {}, {}
+    async with links.fresh_session(conn, wait=20, lane="diagnostic") as cli:
+        for shelf, slot, pon in ports:
+            if links.interactive_pending(conn.id):
+                break
+            result = await cli.run(
+                prof.state_cmd_port.format(olt_if=olt_if(conn, shelf, slot, pon)),
+                overall=20, idle=8,
+            )
+            if result.complete and not result.error:
+                states.update({
+                    key: (P.phase_to_status(phase), phase)
+                    for key, phase in P.parse_onu_state(result.text).items()
+                })
+        if links.interactive_pending(conn.id):
+            return states, optics
+        for key in onus:
+            if links.interactive_pending(conn.id):
+                break
+            command = prof.atten_cmd.format(**onu_command_format(conn, key))
+            result = await cli.run(command, overall=15, idle=8)
+            readings = {}
+            if result.complete and not result.error:
+                values = P.parse_power_attenuation(result.text)
+                readings.update({
+                    name: values[name] for name in ("olt_rx", "onu_rx")
+                    if values[name] is not None
+                })
+            if not readings:
+                log.info("Live optical read incomplete for %s on %s: %s",
+                         key, conn.name, result.text[:200])
+            if readings:
+                optics[key] = readings
+    return states, optics
+
+
+async def poll_cli_optics(conn: OltConn, onus: list[Key]) -> dict[Key, dict[str, float]]:
+    """Read ONU Tx and OLT Tx optical levels for graph averaging."""
+    prof, out = conn.profile, {}
+    async with links.session(conn, wait=60, lane="poll") as cli:
+        for key in onus:
+            command = prof.atten_cmd.format(**onu_command_format(conn, key))
+            result = await cli.run(command, overall=30, idle=15)
+            if not result.complete or result.error:
+                log.info("Optical graph read skipped for ONU %s on %s", key, conn.name)
+                continue
+            optical = P.parse_power_attenuation(result.text)
+            levels = {name: optical[name] for name in ("olt_tx", "onu_tx") if optical[name] is not None}
+            if levels:
+                out[key] = levels
+    return out
+
+
 async def onu_status(conn: OltConn, key: Key, include_mac: bool = True) -> dict:
     prof, fmt = conn.profile, onu_command_format(conn, key)
-    async with links.session(conn, wait=30, lane="check") as cli:
-        d = await cli.run(prof.detail_cmd.format(**fmt), overall=30, idle=15)
-        a = await cli.run(prof.atten_cmd.format(**fmt), overall=30, idle=15)
+    async with links.session(conn, wait=25, lane="status") as cli:
+        a = await cli.run(prof.atten_cmd.format(**fmt), overall=12, idle=6)
+        if not a.complete:
+            raise TelnetError("Timed out while reading ONU optical levels")
+        d = await cli.run(prof.detail_cmd.format(**fmt), overall=12, idle=6)
+        detail_error = ""
+        if not d.complete:
+            await cli.close()
+            detail_error = "Timed out while reading ONU detail information"
+        elif d.error:
+            detail_error = "OLT rejected ONU detail command"
         m = None
-        if include_mac and prof.mac_cmd:      # MAC on the ONU and connected devices; failure must not fail Get status.
+        if include_mac and prof.mac_cmd and not detail_error:
             try:
                 m = await cli.run(prof.mac_cmd.format(**fmt), overall=30, idle=15)
             except (TelnetError, asyncio.TimeoutError):
                 raise
             except Exception:
                 m = None
-    fields_ = {k: P.format_mac(v) for k, v in P.parse_kv(d.text).items()}   # nilai berupa MAC -> XX:XX:XX:XX:XX:XX
+    fields_ = ({k: P.format_mac(v) for k, v in P.parse_kv(d.text).items()}
+               if not detail_error else {})
     phase = next((v for k, v in fields_.items() if "phase" in k.lower()), "")
     rows = P.parse_mac_table(m.text) if m is not None and not m.error else []
+    errors = [message for condition, message in (
+        (a.error, "OLT rejected ONU optical-level command"),
+        (detail_error, detail_error),
+    ) if condition]
     return {"interface": fmt["onu_if"], "phase_state": phase,
             "status": P.phase_to_status(phase) if phase else "unknown",
+            "status_valid": bool(phase) and not detail_error,
             "fields": fields_, "optical": P.parse_power_attenuation(a.text), "history": P.parse_onu_history(d.text)[-10:],
             "mac": {"ok": m is not None and not m.error, "total": len(rows), "rows": rows,
                     "command": prof.mac_cmd.format(**fmt) if prof.mac_cmd else "", "raw": m.text if m is not None else ""},
             "raw": {"detail": d.text, "attenuation": a.text},
-            "error": d.error and a.error}
+            "error": "; ".join(errors)}
 
 
 async def read_onu_mac(conn: OltConn, key: Key) -> dict:
@@ -537,6 +729,8 @@ async def read_onu_mac(conn: OltConn, key: Key) -> dict:
     command = prof.mac_cmd.format(**onu_command_format(conn, key))
     async with links.session(conn, wait=30, lane="check") as cli:
         result = await cli.run(command, overall=30, idle=15)
+        if not result.complete:
+            raise TelnetError("Timed out while reading the ONU MAC table")
     rows = P.parse_mac_table(result.text) if not result.error else []
     return {"ok": not result.error, "total": len(rows), "rows": rows,
             "command": command, "raw": result.text}
@@ -552,6 +746,8 @@ async def onu_text(conn: OltConn, key: Key, kind: str) -> dict:
         for tpl in cmds:
             cmd = tpl.format(onu_if=onu_if(conn, key), vport_if=vport_if(prof, *key))
             r = await cli.run(cmd, overall=30, idle=15)
+            if not r.complete:
+                raise TelnetError(f"Timed out while running '{cmd}'")
             last = (cmd, r)
             if not r.error and r.text.strip():
                 done.append(cmd)
@@ -644,15 +840,18 @@ async def read_cards(conn: OltConn) -> dict:
 
 
 async def scan_uncfg(conn: OltConn) -> dict:
-    async with links.session(conn, wait=180, lane="check") as cli:
+    async with links.session(conn, wait=30, lane="unconfigured") as cli:
         prof = conn.profile
-        r = await cli.run(prof.uncfg_cmd, overall=60, idle=15)
+        r = await cli.run(prof.uncfg_cmd, overall=30, idle=10)
+        if not r.complete:
+            raise TelnetError(f"Timed out while scanning unconfigured ONUs with '{prof.uncfg_cmd}'")
         rows = P.parse_uncfg(r.text) if not r.error else []
-        if (r.error or not rows) and prof.uncfg_cmd_alt:      # Other firmware may use a different command name.
-            r2 = await cli.run(prof.uncfg_cmd_alt, overall=60, idle=15)
+        if r.error and prof.uncfg_cmd_alt:
+            r2 = await cli.run(prof.uncfg_cmd_alt, overall=30, idle=10)
+            if not r2.complete:
+                raise TelnetError(f"Timed out while scanning unconfigured ONUs with '{prof.uncfg_cmd_alt}'")
             rows2 = P.parse_uncfg(r2.text) if not r2.error else []
-            if rows2 or (r.error and not r2.error):
-                r, rows = r2, rows2
+            r, rows = r2, rows2
     return {"rows": rows, "raw": r.text, "ok": not r.error}
 
 

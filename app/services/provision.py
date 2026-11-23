@@ -79,9 +79,13 @@ _ALLOWED = [re.compile(x) for x in [
     r"switchport mode (?:hybrid|trunk|access) vport \d+",
     r"service-port \d+ vport \d+ user-vlan \d+ vlan \d+(?: svlan \d+)?",
     r"service-port \d+ user-vlan \d+ vlan \d+(?: svlan \d+)?",          # C6xx: di interface vport
+    r"service-port \d+ description [\w.\-]{1,40}",
+    r"qos traffic-policy \S+ direction egress",
     r"gemport \d+ tcont \d+",                                              # C6xx
     r"service \S+ gemport \d+(?: cos \d+)? vlan \d+",
-    r"wan-ip ipv4 mode pppoe username \S+ password \S+ vlan-profile \S+ host \d+",
+    r"wan-ip (?:ipv4 mode|\d+ mode) pppoe username \S+ password \S+ vlan-profile \S+(?: host \d+)?",
+    r"host \d+",
+    r"wan \d+ service \S+ host \d+",
     r"vlan port eth_\d+/\d+ mode (?:hybrid def-vlan \d+|transparent|tag vlan \d+(?: pri(?:ority)? \d+)?|trunk vlan [\d,\-]+)",
     r"vlan port veip_\d+ mode hybrid",
     r"no vlan port (?:eth_\d+/\d+|veip_\d+) mode", r"no service [\w.\-]{1,40}", r"no service-port \d+",
@@ -197,9 +201,12 @@ def routing_lines(vlan: int, user: str, pw: str, prof: zte.Profile | None = None
     """Pola PPPoE (OMCI) persis seperti ONU routing di config OLT Anda."""
     prof = prof or zte.PROFILES["legacy"]
     if prof.reg_routing_service and prof.reg_pppoe_wan:
-        return [prof.reg_routing_service.format(svc=svc, vlan=vlan),
-                prof.reg_pppoe_wan.format(user=user, pw=pw, vlan=vlan,
-                                          vlan_profile=prof.pppoe_vlan_profile)]
+        lines = [prof.reg_routing_service.format(svc=svc, vlan=vlan),
+                 prof.reg_pppoe_wan.format(user=user, pw=pw, vlan=vlan,
+                                           vlan_profile=prof.pppoe_vlan_profile)]
+        if prof.reg_pppoe_service:
+            lines.append(prof.reg_pppoe_service)
+        return lines
     routing_filter = prof.reg_routing_filter
     priority_keyword = prof.reg_routing_priority_keyword
     vlan_keyword = prof.reg_routing_vlan_keyword
@@ -217,6 +224,51 @@ def plan_routing_vlan_update(olt, onu, vlan: int, interface_config: str, mng_con
     n_if = _onu_if(olt, onu)
     iface_lines = [line.strip() for line in interface_config.splitlines()]
     mng_lines = [line.strip() for line in mng_config.splitlines()]
+
+    if prof.reg_routing_service and prof.reg_pppoe_wan:
+        service_ports = [line for line in iface_lines if re.match(r"service-port 1\b", line, re.I)]
+        if len(service_ports) != 1 or not re.fullmatch(
+                r"service-port 1 vport 1 user-vlan \d+ vlan \d+", service_ports[0], re.I):
+            raise PlanError("Could not safely identify the ONU's current service-port VLAN; no changes were sent.")
+
+        services = [line for line in mng_lines if re.fullmatch(
+            r"service (\S+) gemport 1 vlan \d+", line, re.I)]
+        wan_lines = [line for line in mng_lines if re.fullmatch(
+            r"wan-ip 1 mode pppoe username \S+ password \S+ vlan-profile VLAN-\d+", line, re.I)]
+        if len(services) != 1:
+            raise PlanError("Could not identify the ONU's routing service; use the full ONU mode update instead.")
+        if len(wan_lines) != 1:
+            raise PlanError("Could not verify the existing PPPoE configuration; use the full ONU mode update instead.")
+
+        service_match = re.fullmatch(r"service (\S+) gemport 1 vlan \d+", services[0], re.I)
+        wan_match = re.fullmatch(
+            r"wan-ip 1 mode pppoe username (\S+) password (\S+) vlan-profile VLAN-\d+",
+            wan_lines[0], re.I,
+        )
+        svc, user, password = service_match.group(1), wan_match.group(1), wan_match.group(2)
+        target_service_port = prof.reg_service_port.format(vlan=vlan)
+        commands = [
+            f"interface {n_if}",
+            "no service-port 1",
+            target_service_port,
+        ]
+        if prof.reg_service_port_description:
+            commands.append(prof.reg_service_port_description.format(name=onu.name or onu.sn))
+        commands += [
+            "exit",
+            f"pon-onu-mng {n_if}",
+            prof.reg_routing_service.format(svc=svc, vlan=vlan),
+            prof.reg_pppoe_wan.format(user=user, pw=password, vlan=vlan,
+                                      vlan_profile=prof.pppoe_vlan_profile),
+            prof.reg_pppoe_service,
+            prof.reg_veip_bridge,
+            "exit",
+        ]
+        return Plan("onu_mode", "Update ONU VLAN (routing mode)", n_if, commands,
+                    warnings=["Only VLAN mapping is updated. Existing PPPoE credentials and routing service are preserved.",
+                              "The ONU may briefly lose service."],
+                    dangerous=True,
+                    meta={"vlan": vlan, "mode": "routing", "user": user, "routing_vlan_only": True})
 
     service_ports = [line for line in iface_lines if re.match(r"service-port 1\b", line, re.I)]
     if len(service_ports) != 1 or not re.fullmatch(
@@ -321,14 +373,23 @@ def plan_register(olt, p: dict, ctx: dict) -> Plan:
     if mode == "onu_pppoe":
         onu_cfg.append(prof.reg_encrypt)
     if prof.reg_dl_limit:
-        onu_cfg.append(prof.reg_dl_limit.format(dl=dl))
+        onu_cfg.append(prof.reg_dl_limit.format(ul=ul, dl=dl))
     if prof.reg_hybrid:
         onu_cfg.append(prof.reg_hybrid)
     cmds = [f"interface {o_if}", f"onu {n} type {otype} sn {sn}", "exit", f"interface {n_if}", *onu_cfg]
     if prof.vport_if:      # C6xx: service-port is under the vport interface.
-        cmds += ["exit", f"interface {_vport_if(olt, olt.shelf, slot, pon, n)}", sp, "exit"]
+        cmds += ["exit", f"interface {_vport_if(olt, olt.shelf, slot, pon, n)}", sp]
+        if mode == "routing":
+            if prof.reg_service_port_description:
+                cmds.append(prof.reg_service_port_description.format(name=name))
+            if prof.reg_vport_qos:
+                cmds.append(prof.reg_vport_qos.format(dl=dl))
+        cmds.append("exit")
     else:
-        cmds += [sp, "exit"]
+        cmds += [sp]
+        if prof.reg_service_port_description:
+            cmds.append(prof.reg_service_port_description.format(name=name))
+        cmds.append("exit")
     cmds.append(f"pon-onu-mng {n_if}")
     warns = []
     warns.append(f"Upload profile '{ul}' and download profile '{dl}' must exist on the OLT; this is checked automatically before sending commands.")

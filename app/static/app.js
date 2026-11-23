@@ -93,3 +93,34 @@ if (settingsDropdown && settingsButton) {
     }
   });
 }
+
+const siteHeader = $("#site-header");
+const mobileNavToggle = $("#mobile-nav-toggle");
+if (siteHeader && mobileNavToggle) {
+  const closeMobileMenu = () => {
+    siteHeader.classList.remove("mobile-open");
+    mobileNavToggle.setAttribute("aria-expanded", "false");
+    mobileNavToggle.setAttribute("aria-label", "Open navigation menu");
+    if (settingsDropdown && settingsButton) {
+      settingsDropdown.classList.remove("open");
+      settingsButton.setAttribute("aria-expanded", "false");
+    }
+  };
+  mobileNavToggle.onclick = () => {
+    const open = siteHeader.classList.toggle("mobile-open");
+    mobileNavToggle.setAttribute("aria-expanded", String(open));
+    mobileNavToggle.setAttribute("aria-label", open ? "Close navigation menu" : "Open navigation menu");
+  };
+  siteHeader.querySelectorAll(".top-menu nav a, .top-meta a").forEach(link => {
+    link.addEventListener("click", closeMobileMenu);
+  });
+  document.addEventListener("click", event => {
+    if (!siteHeader.contains(event.target)) closeMobileMenu();
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape") closeMobileMenu();
+  });
+  window.addEventListener("resize", () => {
+    if (window.innerWidth > 1180) closeMobileMenu();
+  });
+}

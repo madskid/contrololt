@@ -9,8 +9,16 @@ function row(o) {
   <td>${esc(o.ip)}</td><td>${["hioso", "cdata"].includes(o.vendor) ? "—" : o.telnet_port}</td><td>${o.snmp_port}</td><td>${esc(o.hw_version)}</td><td>${esc(o.sw_version) || "—"}</td>
   <td class="num">${o.counts.total}</td><td>${o.write_enabled ? '<span class="badge st-online">ON</span>' : '<span class="muted">off</span>'}</td><td>${ago(o.last_poll_at)}${o.poll_source ? ` <span class="muted small">(${esc(o.poll_source)})</span>` : ""}</td>
   <td title="${esc(o.last_save_msg)}">${save}</td>
-  <td class="row"><a class="btn" href="/olts/${o.id}">View</a><button class="sm" data-act="sync">Sync</button>${o.vendor !== "zte" ? "" : '<button class="sm" data-act="save">Save</button>'}
-  <button class="sm" data-act="edit">Edit</button>  <button class="sm danger" data-act="del">Delete</button></td></tr>`;
+  <td><div class="olt-actions">
+    <button class="sm olt-actions-toggle" type="button" data-action-menu aria-label="Actions for ${esc(o.name)}" aria-haspopup="true" aria-expanded="false">⋮</button>
+    <div class="olt-actions-menu">
+      <a href="/olts/${o.id}">View</a>
+      <button type="button" data-act="sync">Sync</button>${o.vendor !== "zte" ? "" : '<button type="button" data-act="save">Save</button>'}
+      <button type="button" data-act="telnet" ${o.telnet_configured && o.telnet_user ? "" : 'disabled title="Configure Telnet credentials first"'}>Web Telnet</button>
+      <button type="button" data-act="edit">Edit</button>
+      <button type="button" class="danger" data-act="del">Delete</button>
+    </div>
+  </div></td></tr>`;
 }
 function render() {
   const q = ($("#f-q").value || "").toLowerCase(), st = $("#f-status").value;
@@ -119,11 +127,39 @@ form.onsubmit = async ev => {
     toast(editingId ? "OLT updated; scheduling a resync…" : (o.vendor !== "zte" ? `${o.vendor.toUpperCase()} OLT added — starting SNMP sync…` : "OLT added — retrieving SNMP, running-config, and all ONUs…"));
   } catch (e) { toast(e.message, true); } finally { btn.disabled = false; }
 };
+function closeActionMenus() {
+  $$(".olt-actions.open").forEach(menu => {
+    menu.classList.remove("open");
+    const toggle = menu.querySelector("[data-action-menu]");
+    toggle.setAttribute("aria-expanded", "false");
+    menu.querySelector(".olt-actions-menu").style.cssText = "";
+  });
+}
 $("#olt-table").addEventListener("click", async ev => {
+  const toggle = ev.target.closest("button[data-action-menu]");
+  if (toggle) {
+    const actions = toggle.closest(".olt-actions"), opening = !actions.classList.contains("open");
+    closeActionMenus();
+    if (opening) {
+      const menu = actions.querySelector(".olt-actions-menu");
+      actions.classList.add("open"); toggle.setAttribute("aria-expanded", "true");
+      const buttonRect = toggle.getBoundingClientRect(), menuRect = menu.getBoundingClientRect();
+      const top = buttonRect.bottom + menuRect.height + 8 > window.innerHeight
+        ? Math.max(4, buttonRect.top - menuRect.height - 4) : buttonRect.bottom + 4;
+      const left = Math.max(4, Math.min(window.innerWidth - menuRect.width - 4, buttonRect.right - menuRect.width));
+      menu.style.top = `${top}px`; menu.style.left = `${left}px`;
+    }
+    return;
+  }
   const b = ev.target.closest("button[data-act]"); if (!b) return;
   const id = +b.closest("tr").dataset.id, o = OLTS.get(id);
+  closeActionMenus();
   try {
     if (b.dataset.act === "edit") openDialog(o);
+    else if (b.dataset.act === "telnet") {
+      const popup = window.open(`/olts/${id}/telnet`, `olt-telnet-${id}`, "popup,width=1000,height=700");
+      if (!popup) toast("Allow popups for this site to open Web Telnet.", true);
+    }
     else if (b.dataset.act === "sync") { await api(`/api/olts/${id}/sync`, {method: "POST"}); toast("Sync scheduled"); }
     else if (b.dataset.act === "save") {
       b.disabled = true; const r = await api(`/api/olts/${id}/save-config`, {method: "POST"});
@@ -133,6 +169,12 @@ $("#olt-table").addEventListener("click", async ev => {
     }
   } catch (e) { toast(e.message, true); b.disabled = false; }
 });
+document.addEventListener("click", ev => {
+  if (!ev.target.closest(".olt-actions")) closeActionMenus();
+});
+window.addEventListener("scroll", closeActionMenus, true);
+window.addEventListener("resize", closeActionMenus);
+document.addEventListener("keydown", ev => { if (ev.key === "Escape") closeActionMenus(); });
 onEvent(m => {
   if (m.type === "olt") { const o = OLTS.get(m.id); if (!o) return load(); Object.assign(o, m); render(); }
   else if (m.type === "counts") { const o = OLTS.get(m.olt_id); if (o) { o.counts = m.counts; render(); } }

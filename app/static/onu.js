@@ -1,8 +1,14 @@
 const id = window.ONU_ID, loaded = {};
-let timer = null, last = null, series = {in: [], out: []}, signalSeries = [], statusRequest = 0;
+let timer = null, last = null, series = {in: [], out: []}, signalSeries = [], statusRequest = 0, statusRequestActive = false;
 let currentOnu = null;
 let headerWanRefreshInProgress = false;
+let onuMacRequest = null, onuMacValue = null, onuMacFetchedAt = 0;
 let headerRxWarn = -30, headerRxCrit = -32;
+const onuOpticalValue = (status, value) => {
+  const effectiveStatus = status === "unknown" ? currentOnu?.status || status : status;
+  if (effectiveStatus === "power_fail") return null;
+  return currentOnu?.olt?.vendor === "zte" ? value : opticalValue(effectiveStatus, value);
+};
 const fmtBps = v => v == null ? "—" : v >= 1e9 ? (v / 1e9).toFixed(2) + " Gbps" : v >= 1e6 ? (v / 1e6).toFixed(2) + " Mbps" : v >= 1e3 ? (v / 1e3).toFixed(1) + " kbps" : v + " bps";
 const dbm = v => v == null ? "—" : v.toFixed(2) + " dBm";
 const pre = t => `<pre class="out">${esc(t || "(empty output)")}</pre>`;
@@ -11,8 +17,8 @@ function updateHeaderStatus(status, phase, optical) {
   $("#onu-header-badge").innerHTML = badge(status);
   $("#onu-header-phase").textContent = phase || "—";
   $("#onu-header-rx").innerHTML =
-    `${rx(opticalValue(status, optical.onu_rx), headerRxWarn, headerRxCrit)} / ${rx(opticalValue(status, optical.olt_rx), headerRxWarn, headerRxCrit)} dBm`;
-  recordSignal(opticalValue(status, optical.olt_rx));
+    `${rx(onuOpticalValue(status, optical.onu_rx), headerRxWarn, headerRxCrit)} / ${rx(onuOpticalValue(status, optical.olt_rx), headerRxWarn, headerRxCrit)} dBm`;
+  recordSignal(onuOpticalValue(status, optical.olt_rx));
 }
 
 function recordSignal(value) {
@@ -54,6 +60,18 @@ async function refreshHeaderStatus() {
   pollTraffic.lastSignal = Date.now();
 }
 
+function getOnuMac() {
+  if (onuMacValue && Date.now() - onuMacFetchedAt < 10000) return Promise.resolve(onuMacValue);
+  if (!onuMacRequest) {
+    onuMacRequest = api(`/api/onus/${id}/mac`).then(value => {
+      onuMacValue = value;
+      onuMacFetchedAt = Date.now();
+      return value;
+    }).finally(() => { onuMacRequest = null; });
+  }
+  return onuMacRequest;
+}
+
 async function header() {
   const editable = window.USER_ROLE === "administrator";
   const oltLimited = window.USER_ROLE === "olt_limited";
@@ -72,7 +90,7 @@ async function header() {
         <label><span>EPON port / ONU</span>${esc(o.interface)}</label>
         <label><span>ONU MAC</span>${esc(o.sn || "—")}</label></div>
       <div class="onu-info-col"><label><span>Status</span><span class="onu-header-status"><span id="onu-header-badge">${badge(o.status)}</span> <small id="onu-header-phase" class="muted">${esc(o.phase_state)}</small></span></label>
-        <label><span>ONU Rx</span><b id="onu-header-rx">${rx(opticalValue(o.status, o.rx_power), headerRxWarn, headerRxCrit)} / — dBm</b></label>
+        <label><span>ONU Rx</span><b id="onu-header-rx">${rx(onuOpticalValue(o.status, o.rx_power), headerRxWarn, headerRxCrit)} / — dBm</b></label>
         <label><span>WAN IP / Remote Web</span><span id="onu-wan-ip" class="muted small">Checking active PPPoE…</span></label>
         <label><span>PPPoE username</span><code id="onu-pppoe-user" data-configured="">—</code></label>
         <label><span>Integration mode</span>Read-only SNMP monitoring</label></div></div>`;
@@ -95,7 +113,7 @@ async function header() {
         <label><span>SN / MAC</span>${esc(o.sn || "—")}</label>
         <label><span>ONU type</span>${esc(o.onu_type || "—")}</label></div>
       <div class="onu-info-col"><label><span>Status</span><span class="onu-header-status"><span id="onu-header-badge">${badge(o.status)}</span> <small id="onu-header-phase" class="muted">${esc(o.phase_state)}</small></span></label>
-        <label><span>ONU Rx</span><b id="onu-header-rx">${rx(opticalValue(o.status, o.rx_power), headerRxWarn, headerRxCrit)} / — dBm</b></label></div></div>`;
+        <label><span>ONU Rx</span><b id="onu-header-rx">${rx(onuOpticalValue(o.status, o.rx_power), headerRxWarn, headerRxCrit)} / — dBm</b></label></div></div>`;
     show("status");
     return;
   }
@@ -116,7 +134,7 @@ async function header() {
           : esc(o.name || "—")}</label>
         <label><span>ONU MAC</span>${esc(o.sn || "—")}</label></div>
       <div class="onu-info-col"><label><span>Status</span><span class="onu-header-status"><span id="onu-header-badge">${badge(o.status)}</span> <small id="onu-header-phase" class="muted">${esc(o.phase_state)}</small></span></label>
-        <label><span>ONU Rx</span><b id="onu-header-rx">${rx(opticalValue(o.status, o.rx_power), headerRxWarn, headerRxCrit)} / — dBm</b></label>
+        <label><span>ONU Rx</span><b id="onu-header-rx">${rx(onuOpticalValue(o.status, o.rx_power), headerRxWarn, headerRxCrit)} / — dBm</b></label>
         <label><span>WAN IP / Remote Web</span><span id="onu-wan-ip" class="muted small">Checking active PPPoE…</span></label>
         <label><span>PPPoE username</span><code id="onu-pppoe-user" data-configured="${esc(o.pppoe_user || "")}">${esc(o.pppoe_user || "—")}</code></label>
         <label><span>Integration mode</span>${hiosoActionsEnabled
@@ -143,8 +161,10 @@ async function header() {
     loadHeaderWanIp();
     return;
   }
-  const f = await api("/api/filters");
-  const types = await api(`/api/onu-types?q=${encodeURIComponent(o.onu_type)}`);
+  const [f, types] = await Promise.all([
+    api("/api/filters"),
+    api(`/api/onu-types?q=${encodeURIComponent(o.onu_type)}`),
+  ]);
   headerRxWarn = o.olt.rx_warn ?? -30;
   headerRxCrit = o.olt.rx_crit ?? -32;
   const opt = (arr, cur) => '<option value="">—</option>' + arr.map(x => `<option value="${x.id}" ${x.id === cur ? "selected" : ""}>${esc(x.name)}</option>`).join("");
@@ -164,7 +184,7 @@ async function header() {
     </div>
     <div class="onu-info-col">
       <label><span>Status</span><span class="onu-header-status"><span id="onu-header-badge">${badge(o.status)}</span> <small id="onu-header-phase" class="muted">${esc(o.phase_state)}</small></span></label>
-      <label><span>ONU/OLT Rx signal</span><b id="onu-header-rx">${rx(opticalValue(o.status, o.rx_power), o.olt.rx_warn, o.olt.rx_crit)} / ${rx(opticalValue(o.status, o.olt_rx_power), o.olt.rx_warn, o.olt.rx_crit)} dBm</b></label>
+      <label><span>ONU/OLT Rx signal</span><b id="onu-header-rx">${rx(onuOpticalValue(o.status, o.rx_power), o.olt.rx_warn, o.olt.rx_crit)} / ${rx(onuOpticalValue(o.status, o.olt_rx_power), o.olt.rx_warn, o.olt.rx_crit)} dBm</b></label>
       <label><span>Attached VLANs</span>${o.vlan ?? "—"}</label>
       <label><span>ONU</span>${esc(o.interface)}</label>
       <label><span>SN</span>${esc(o.sn)} ${editable ? '<button type="button" class="sm" id="b-replace-sn">Replace SN</button>' : ""}</label>
@@ -275,17 +295,16 @@ async function header() {
       if (o.olt.cli_family === "c6xx") {
         try {
           await save();
+          Object.assign(o, data, {name, description: name, cfg_name: name, name_locked: true});
           toast("Saved in dashboard database");
-          await header();
         } catch (e) { toast(e.message, true); }
         return;
       }
       executeAction({action: "rename_onu", onu_id: id, params: {name}, title: "Rename ONU", button: $("#e-save"), onDone: async () => {
         try {
           await save();
+          Object.assign(o, data, {name, description: name, cfg_name: name, name_locked: true});
         } catch (e) { toast(`The OLT name was changed, but the dashboard data could not be saved: ${e.message}`, true); return; }
-        try { await header(); }
-        catch (e) { toast(`The change was saved, but the page could not be refreshed: ${e.message}`, true); }
       }});
       return;
     }
@@ -301,10 +320,16 @@ function loading(el, msg = "Retrieving data from OLT…") { el.innerHTML = `<p c
 function failed(el, e, retry) { el.innerHTML = `<p class="err">${esc(e.message)}</p><button class="sm" id="retry">Retry</button>`; $("#retry", el).onclick = retry; }
 
 async function tabStatus() {
-  const el = $("#tab-status"); loading(el);
+  if (statusRequestActive) return;
+  statusRequestActive = true;
+  const el = $("#tab-status");
   const request = ++statusRequest;
+  if (currentOnu?.olt?.vendor === "zte" && $("#onu-header-rx")) {
+    $("#onu-header-rx").textContent = "— / — dBm";
+  }
+  loading(el, "Reading current status and optical levels from the OLT…");
   try {
-    const r = await api(`/api/onus/${id}/status?summary=true`), o = r.optical;
+    const r = await api(`/api/onus/${id}/status`), o = r.optical;
     updateHeaderStatus(r.status, r.phase_state, o);
     if (currentOnu?.olt.vendor === "cdata") {
       const fields = Object.entries(r.fields || {}).map(([key, value]) =>
@@ -334,27 +359,32 @@ async function tabStatus() {
     el.innerHTML = `<div class="row between"><b>${esc(r.interface)}</b><button class="sm" id="r1">Refresh</button></div>
     <div class="big">
       <div class="tile"><b>${badge(r.status)}</b><span>Phase: ${esc(r.phase_state || "—")}</span></div>
-      <div class="tile"><b>${dbm(opticalValue(r.status, o.onu_rx))}</b><span>ONU Rx</span></div>
-      <div class="tile"><b>${dbm(opticalValue(r.status, o.olt_rx))}</b><span>OLT Rx</span></div>
-      <div class="tile"><b>${dbm(opticalValue(r.status, o.onu_tx))}</b><span>Tx ONU</span></div>
-      <div class="tile"><b>${opticalValue(r.status, o.att_down) == null ? "—" : o.att_down.toFixed(1) + " dB"}</b><span>Downstream attenuation</span></div>
-      <div class="tile"><b>${opticalValue(r.status, o.att_up) == null ? "—" : o.att_up.toFixed(1) + " dB"}</b><span>Upstream attenuation</span></div>
+      <div class="tile"><b>${dbm(onuOpticalValue(r.status, o.onu_rx))}</b><span>ONU Rx</span></div>
+      <div class="tile"><b>${dbm(onuOpticalValue(r.status, o.olt_rx))}</b><span>OLT Rx</span></div>
+      <div class="tile"><b>${dbm(onuOpticalValue(r.status, o.onu_tx))}</b><span>Tx ONU</span></div>
+      <div class="tile"><b>${onuOpticalValue(r.status, o.att_down) == null ? "—" : o.att_down.toFixed(1) + " dB"}</b><span>Downstream attenuation</span></div>
+      <div class="tile"><b>${onuOpticalValue(r.status, o.att_up) == null ? "—" : o.att_up.toFixed(1) + " dB"}</b><span>Upstream attenuation</span></div>
     </div>
     ${r.status === "unknown" ? '<p class="err">Could not read the phase state from OLT output — see the raw output below.</p>' : ""}
+    ${r.error ? `<p class="err small">${esc(r.error)}</p>` : ""}
     ${kv ? `<dl class="kv">${kv}</dl>` : ""}
     <section id="status-mac"><h4 class="slot">MAC address</h4><p class="muted small">Loading MAC table…</p></section>
     ${r.history && r.history.length ? `<h4 class="slot">ONU history (last 10)</h4><table><thead><tr><th>#</th><th>Authpass</th><th>Offline</th><th>Cause</th></tr></thead><tbody>${r.history.map(h => `<tr><td>${h.n}</td><td>${esc(h.authpass)}</td><td>${h.offline ? esc(h.offline) : '<span class="muted">online now</span>'}</td><td>${esc(h.cause) || "—"}</td></tr>`).join("")}</tbody></table>` : ""}
     <details ${kv ? "" : "open"}><summary>Raw OLT output</summary>${pre(r.raw.detail)}${pre(r.raw.attenuation)}<div id="status-mac-raw"></div></details>`;
     $("#r1").onclick = tabStatus;
     requestAnimationFrame(() => loadStatusMac(request));
-  } catch (e) { failed(el, e, tabStatus); }
+  } catch (e) {
+    failed(el, e, tabStatus);
+  } finally {
+    statusRequestActive = false;
+  }
 }
 
 async function loadStatusMac(request) {
   const section = $("#status-mac");
   if (!section || request !== statusRequest) return;
   try {
-    const mac = await api(`/api/onus/${id}/mac`);
+    const mac = await getOnuMac();
     if (request !== statusRequest || !$("#status-mac")) return;
     const rows = mac.rows.length
       ? `<table><thead><tr><th>MAC address</th><th>VLAN</th><th>Type</th><th>Details</th></tr></thead><tbody>${mac.rows.map(m =>
@@ -375,45 +405,31 @@ async function loadHeaderWanIp() {
   if (!display) return;
   if (window.onuWanIpTimer) clearInterval(window.onuWanIpTimer);
   try {
-    await refreshHeaderWanIpsFromOlt();
-    window.onuWanIpTimer = setInterval(refreshHeaderWanIpsFromOlt, 60000);
+    const cached = await api(`/api/mikrotik/onus/${id}/wan-ips`);
+    if ($("#onu-wan-ip")) renderHeaderWanIps(cached);
+    void refreshHeaderWanIps();
+    window.onuWanIpTimer = setInterval(refreshHeaderWanIps, 60000);
   } catch (e) {
     if (!$("#onu-wan-ip")) return;
     if (!display.querySelector("a")) {
       display.className = "err small";
       display.textContent = `WAN IP lookup failed: ${e.message}`;
     }
+    void refreshHeaderWanIps();
   }
 }
 
-async function refreshHeaderWanIpsFromOlt() {
+async function refreshHeaderWanIps() {
   if (headerWanRefreshInProgress) return;
   headerWanRefreshInProgress = true;
   const display = $("#onu-wan-ip");
-  if (display) {
+  if (display && !display.dataset.loaded) {
     display.className = "muted small";
     display.textContent = "Checking active PPPoE…";
   }
   try {
-    if (["hioso", "cdata"].includes(currentOnu?.olt.vendor)) {
-      const result = await api(`/api/mikrotik/onus/${id}/wan-ips?refresh=true`);
-      if ($("#onu-wan-ip")) renderHeaderWanIps(result);
-      return;
-    }
-    const mac = await api(`/api/onus/${id}/mac`);
-    if (!display) return;
-    if (!mac.ok) {
-      display.className = "err small";
-      display.textContent = `Could not read ONU MAC table from OLT: ${mac.raw || "command rejected"}`;
-      return;
-    }
-    const macs = [...new Set(mac.rows.map(row => row.mac))];
-    if (macs.length) {
-      await refreshHeaderWanIps(macs);
-      return;
-    }
-    const empty = await api(`/api/mikrotik/onus/${id}/wan-ips?refresh=true`);
-    renderHeaderWanIps(empty);
+    const result = await api(`/api/mikrotik/onus/${id}/wan-ips?refresh=true`);
+    if ($("#onu-wan-ip")) renderHeaderWanIps(result);
   } catch (e) {
     if (display) {
       display.className = "err small";
@@ -424,25 +440,11 @@ async function refreshHeaderWanIpsFromOlt() {
   }
 }
 
-async function refreshHeaderWanIps(macs) {
-  const display = $("#onu-wan-ip");
-  if (!display || !macs.length) return;
-  try {
-    const query = new URLSearchParams();
-    macs.forEach(mac => query.append("mac", mac));
-    const result = await api(`/api/mikrotik/onus/${id}/wan-ips?${query}`);
-    if ($("#onu-wan-ip")) renderHeaderWanIps(result);
-  } catch (e) {
-    if ($("#onu-wan-ip")) {
-      display.className = "err small";
-      display.textContent = `WAN IP refresh failed: ${e.message}`;
-    }
-  }
-}
-
 function renderHeaderWanIps(result) {
   const display = $("#onu-wan-ip");
   if (!display) return;
+  display.dataset.loaded = "true";
+  display.title = result.cached ? result.message : "";
   const username = $("#onu-pppoe-user");
   if (result.ambiguous) {
     if (username && !username.dataset.configured) username.textContent = "Ambiguous";

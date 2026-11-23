@@ -24,7 +24,7 @@ class TelnetError(Exception):
 
 
 class BusyError(Exception):
-    """The OLT is in use by another operation (per-OLT lock)."""
+    """The OLT is in use by another operation (locked)."""
 
 
 @dataclass
@@ -85,6 +85,7 @@ class TelnetSession:
         self.reader: asyncio.StreamReader | None = None
         self.writer: asyncio.StreamWriter | None = None
         self._pending = b""
+        self.prompt = ""
 
     @property
     def closed(self) -> bool:
@@ -158,20 +159,35 @@ class TelnetSession:
         elif idx == -1:
             raise TelnetError("No password prompt received from the OLT")
 
-        prompt = PROMPT_RE.search(text[-120:])
-        if prompt and prompt.group(1).endswith(">"):
+        prompt = PROMPT_RE.search(text[-120:]) or PROMPT_RE.search("\n" + text)
+        if not prompt:
+            raise TelnetError("No recognizable CLI prompt received from the OLT")
+        if prompt.group(1).endswith(">"):
             await self._send("enable")
             text, idx = await self._collect([PASS_RE, PROMPT_RE], 8, 8)
             if idx == 0:
                 await self._send(enable_password or password)
                 text, idx = await self._collect([PROMPT_RE], 8, 8)
-            if idx == -1 or not (PROMPT_RE.search(text[-120:]) or PROMPT_RE.search("\n" + text)).group(1).endswith("#"):
-                raise TelnetError("Failed to enter enable mode (incorrect enable password?)")
+            prompt = PROMPT_RE.search(text[-120:]) or PROMPT_RE.search("\n" + text)
+        if idx == -1 or not prompt or not prompt.group(1).endswith("#"):
+            raise TelnetError("Failed to enter enable mode (incorrect enable password?)")
+        self.prompt = prompt.group(1)
         await self.run("terminal length 0", overall=8, idle=5)
 
     async def _send(self, line: str) -> None:
         self.writer.write((line + "\r\n").encode())
         await self.writer.drain()
+
+    async def send_terminal_data(self, data: str) -> None:
+        if self.closed:
+            raise TelnetError("Telnet session is already closed")
+        self.writer.write(data.encode("utf-8"))
+        await self.writer.drain()
+
+    async def read_terminal(self, timeout: float = 1) -> str:
+        if self.closed:
+            raise TelnetError("Telnet session is already closed")
+        return await self._read(timeout)
 
     async def run(self, cmd: str, overall: float = 60, idle: float = 20, confirm: bool = False) -> CmdResult:
         """Send a command and wait for the prompt. With confirm=True, answer 'yes' to [yes/no] prompts."""

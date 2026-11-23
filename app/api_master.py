@@ -43,12 +43,13 @@ def _csv(rows: list[list], header: list[str], filename: str) -> StreamingRespons
     def safe(v):  # cegah CSV/formula injection di Excel
         v = "" if v is None else str(v)
         return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
-    buf = io.StringIO()
-    w = csv.writer(buf)
+    buf = io.StringIO(newline="")
+    buf.write("sep=;\r\n")
+    w = csv.writer(buf, delimiter=";")
     w.writerow(header)
     for r in rows:
         w.writerow([safe(x) for x in r])
-    return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
+    return StreamingResponse(iter(["\ufeff" + buf.getvalue()]), media_type="text/csv; charset=utf-8",
                              headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
@@ -937,7 +938,7 @@ async def unconfigured_registered(b: UnconfiguredSerialsIn, s: AsyncSession = De
     if serials:
         rows = (await s.execute(
             select(ONU, OLT.name, OLT.vendor, OLT.write_enabled).join(OLT, OLT.id == ONU.olt_id)
-            .where(func.upper(func.trim(ONU.sn)).in_(serials))
+            .where(ONU.sn.in_(serials))
             .order_by(OLT.name, ONU.slot, ONU.pon, ONU.onu_number)
         )).all()
         for onu, olt_name, vendor, write_enabled in rows:
@@ -951,7 +952,9 @@ async def unconfigured_registered(b: UnconfiguredSerialsIn, s: AsyncSession = De
 
 # ───────────────────────── Graphs ─────────────────────────
 @router.get("/graphs")
-async def graph_data(olt_id: int, metric: Literal["if_in", "if_out", "pon_rx", "onu_status", "up_rx", "up_tx", "up_temp"],
+async def graph_data(olt_id: int, metric: Literal[
+                         "if_in", "if_out", "pon_rx", "pon_olt_tx", "pon_onu_tx",
+                         "onu_status", "up_rx", "up_tx", "up_temp"],
                      hours: int = Query(24, ge=1, le=24 * 14), s: AsyncSession = Depends(get_session)):
     await _get_olt(s, olt_id)
     cutoff = utcnow() - timedelta(hours=hours)

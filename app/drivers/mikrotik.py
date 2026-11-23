@@ -264,6 +264,11 @@ class MikroClient:
                         if lowered in session.get("name", "").casefold()]
         return sessions
 
+    async def pppoe_active_for_user(self, username: str) -> list[dict[str, str]]:
+        sessions = await self._print("/ppp/active", _ACTIVE_PROPS, f"?name={username}")
+        return [session for session in sessions
+                if session.get("service", "").casefold() in ("", "pppoe")]
+
     async def disconnect_active(self, active_id: str) -> None:
         await self._command("/ppp/active/remove", f"=.id={active_id}")
 

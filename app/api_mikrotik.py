@@ -80,6 +80,27 @@ def _one_pppoe_match_per_user(matches: list[dict]) -> list[dict]:
     return list(unique.values())
 
 
+def _cached_wan_ip_result(rows: list[OnuWanIp]) -> dict:
+    matches = [{
+        "router": row.router,
+        "username": row.username,
+        "mac": row.mac,
+        "mac_compact": row.mac_compact,
+        "ip": row.ip,
+        "url": _wan_ip_url(row.ip),
+        "uptime": "",
+    } for row in rows]
+    return {
+        "matches": matches,
+        "errors": [],
+        "active_sessions": 0,
+        "ambiguous": False,
+        "message": "Showing the last known PPPoE match." if matches
+        else "No last known PPPoE match is available.",
+        "cached": True,
+    }
+
+
 def _routers_for_olt(routers: list[MikroRouter], olt: OLT) -> list[MikroRouter]:
     if olt.vendor != "cdata":
         return routers
@@ -509,11 +530,17 @@ async def mac_lookup(rid: int, username: str, s: AsyncSession = Depends(get_sess
 async def onu_wan_ips(onu_id: int, mac: list[str] = Query(default=[], max_length=64),
                       refresh: bool = False,
                       s: AsyncSession = Depends(get_session)):
-    """Return WAN IPs from currently active PPPoE sessions matching the ONU's MACs."""
+    """Return cached ONU WAN IPs, or refresh them from active PPPoE sessions."""
     onu = await s.get(ONU, onu_id)
     if not onu or onu.hidden_duplicate:
         raise HTTPException(404, "ONU not found")
     olt = await s.get(OLT, onu.olt_id)
+
+    if not mac and not refresh:
+        cached_matches = (await s.scalars(
+            select(OnuWanIp).where(OnuWanIp.onu_id == onu_id)
+        )).all()
+        return _cached_wan_ip_result(cached_matches)
 
     if not mac:
         cached_macs = (await s.scalars(
@@ -521,12 +548,15 @@ async def onu_wan_ips(onu_id: int, mac: list[str] = Query(default=[], max_length
         )).all() if refresh else []
         mac = [row.mac for row in cached_macs]
         if not mac:
-            await s.execute(delete(OnuWanIp).where(OnuWanIp.onu_id == onu_id))
-            await s.commit()
-            return {
-                "matches": [], "errors": [], "active_sessions": 0,
-                "message": "No MAC addresses are available to match against PPPoE sessions.",
-            }
+            cached_matches = (await s.scalars(
+                select(OnuWanIp).where(OnuWanIp.onu_id == onu_id)
+            )).all()
+            cached = _cached_wan_ip_result(cached_matches)
+            if cached_matches:
+                cached["message"] = "Could not refresh without cached ONU MACs; showing the last known PPPoE match."
+            else:
+                cached["message"] = "No cached ONU MAC addresses are available to check active PPPoE sessions."
+            return cached
 
     macs = {
         re.sub(r"[^0-9A-Fa-f]", "", value).upper()
@@ -567,7 +597,11 @@ async def onu_wan_ips(onu_id: int, mac: list[str] = Query(default=[], max_length
 
     async def read_matches(router: MikroRouter) -> tuple[list[dict], str | None, int]:
         try:
-            sessions = await _client(router).pppoe_active()
+            client = _client(router)
+            if olt and olt.vendor not in ("cdata", "hioso") and onu.pppoe_user.strip():
+                sessions = await client.pppoe_active_for_user(onu.pppoe_user.strip())
+            else:
+                sessions = await client.pppoe_active()
         except MikroError as exc:
             return [], f"{router.name}: {exc}", 0
         matches = []

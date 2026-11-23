@@ -351,10 +351,11 @@ async def execute(b: ExecIn, user: str = Depends(require_user), s: AsyncSession 
         return None
 
     try:
-        res = await _guard(V.run_plan(
-            conn, commands, rollback,
-            pre=pre if b.action in ("register_onu", "apply_speed", "onu_mode", "convert_tcont") else None,
-        ))
+        async with zte.links.interactive(olt.id):
+            res = await _guard(V.run_plan(
+                conn, commands, rollback,
+                pre=pre if b.action in ("register_onu", "apply_speed", "onu_mode", "convert_tcont") else None,
+            ))
     except V.PlanError as exc:
         await _audit(s, user, olt, b, plan, False, commands, str(exc), custom)
         raise HTTPException(409, str(exc))
@@ -699,9 +700,10 @@ async def _replace_onu_sn(onu_id: int, body: ReplaceSnIn, user: str, s: AsyncSes
         raise HTTPException(409, f"SN {new_sn} is already registered in the dashboard.")
 
     olt_if = V._olt_if(olt, onu.slot, onu.pon)
+    olt_config_cmd = zte.olt_config_command(conn, onu.shelf, onu.slot, onu.pon)
     try:
         async with zte.links.fresh_session(conn, wait=60, lane="check") as cli:
-            config = await cli.run(f"show running-config interface {olt_if}", overall=60, idle=20)
+            config = await cli.run(olt_config_cmd, overall=60, idle=20)
             service_outputs = []
             names = zte.onu_command_format(conn, key)
             for template in conn.profile.cfg_cmds:
@@ -794,7 +796,7 @@ async def _replace_onu_sn(onu_id: int, body: ReplaceSnIn, user: str, s: AsyncSes
     async def restore_old() -> tuple[bool, str]:
         try:
             async with zte.links.fresh_session(conn, wait=60, lane="config") as cli:
-                current = await cli.run(f"show running-config interface {olt_if}", overall=60, idle=20)
+                current = await cli.run(olt_config_cmd, overall=60, idle=20)
                 if current.error or not current.complete:
                     return False, f"Could not inspect ONU registration before recovery: {current.text.strip()[:200]}"
                 current_item = next((item for item in P.parse_running_config(current.text)

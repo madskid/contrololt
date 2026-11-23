@@ -1,5 +1,6 @@
 """REST API + WebSocket."""
 import asyncio
+import logging
 import re
 from datetime import datetime
 from typing import Literal, Optional
@@ -9,19 +10,21 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.websockets import WebSocketDisconnect
 
 from app.bus import bus
 from app.config import settings
 from app.db import SessionLocal, get_session
 from app.drivers import cdata, hioso, zte
 from app.drivers.snmp import SnmpError
-from app.drivers.telnet import BusyError, TelnetError
+from app.drivers.telnet import BusyError, TelnetError, TelnetSession
 from app.models import MikroRouter, OLT, ONU, User, utcnow
-from app.security import enc, require_user, user_olt_ids
+from app.security import dec, enc, require_user, user_olt_ids
 from app.services import sync
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_user)])
 ws_router = APIRouter()
+log = logging.getLogger("smartolt.api")
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-]{0,62}$")
 EMPTY_COUNTS = {**{k: 0 for k in sync.STATUSES}, "total": 0}
 
@@ -435,6 +438,21 @@ async def onu_status(onu_id: int, summary: bool = Query(False), s: AsyncSession 
     if not onu:
         raise HTTPException(404, "ONU not found")
     olt = await s.get(OLT, onu.olt_id)
+    if summary and olt and olt.vendor == "zte":
+        interface = zte.profile_for(olt.cli_family).onu_if.format(
+            shelf=onu.shelf, slot=onu.slot, pon=onu.pon, onu=onu.onu_number
+        )
+        return {
+            "status": onu.status,
+            "phase_state": onu.phase_state,
+            "optical": {"onu_rx": onu.rx_power, "olt_rx": onu.olt_rx_power},
+            "interface": interface,
+            "fields": {},
+            "history": [],
+            "mac": {"ok": False, "total": 0, "rows": [], "command": "", "raw": ""},
+            "raw": {"detail": "", "attenuation": ""},
+            "error": "",
+        }
     if olt and olt.vendor == "hioso":
         try:
             data = await hioso.read_onus(hioso.client_from_row(olt))
@@ -491,9 +509,12 @@ async def onu_status(onu_id: int, summary: bool = Query(False), s: AsyncSession 
                 "fields": {"ONU MAC": item.get("mac", "").upper(), "ONU index": f"{onu.slot}/{onu.pon}:{onu.onu_number}"},
                 "error": ""}
     onu, olt, conn, key = await _onu_ctx(s, onu_id)
-    res = await _guard(zte.onu_status(conn, key, include_mac=not summary))
+    async with zte.links.interactive(olt.id):
+        res = await _guard(zte.onu_status(conn, key, include_mac=False))
     optical, changed = res["optical"], False
-    res["status"] = sync.effective_status(res["status"], (optical.get("onu_rx"), optical.get("olt_rx")))
+    status_valid = res.get("status_valid", res["status"] != "unknown" and not res.get("error"))
+    if status_valid:
+        res["status"] = sync.effective_status(res["status"], (optical.get("onu_rx"), optical.get("olt_rx")))
     for k, v in res["fields"].items():          # Distance from detail-info (e.g. "ONU Distance: 3540m").
         if "distance" in k.lower() and (m := re.search(r"\d+", v)) and onu.distance_m != int(m.group()):
             onu.distance_m, changed = int(m.group()), True
@@ -502,7 +523,7 @@ async def onu_status(onu_id: int, summary: bool = Query(False), s: AsyncSession 
             onu.auth_date, changed = datetime.strptime(res["history"][0]["authpass"], "%Y-%m-%d %H:%M:%S"), True
         except ValueError:
             pass
-    live = res["status"] != "unknown" and not res["error"]
+    live = status_valid and res["status"] != "unknown"
     mac = res.get("mac", {})
     if mac.get("ok"):
         changed = await sync.store_onu_macs(s, onu.id, mac["rows"]) or changed
@@ -511,26 +532,208 @@ async def onu_status(onu_id: int, summary: bool = Query(False), s: AsyncSession 
         if onu.status != res["status"] or onu.phase_state != res["phase_state"]:
             onu.status, onu.phase_state, onu.status_changed_at = res["status"], res["phase_state"], now
             changed = True
-        for col, val in (("rx_power", optical.get("onu_rx")), ("olt_rx_power", optical.get("olt_rx"))):
-            if val is not None and getattr(onu, col) != val:
-                setattr(onu, col, val)
-                changed = True
+    optical_changed = False
+    for col, val in (("rx_power", optical.get("onu_rx")), ("olt_rx_power", optical.get("olt_rx"))):
+        if val is not None and getattr(onu, col) != val:
+            setattr(onu, col, val)
+            changed = optical_changed = True
     if changed:
         onu.updated_at = utcnow()
         await s.commit()
-        if live:
+        if live or optical_changed:
             await bus.publish({"type": "onus", "olt_id": onu.olt_id, "changes": [
                 {"id": onu.id, "status": onu.status, "phase_state": onu.phase_state,
                  "rx_power": onu.rx_power, "olt_rx_power": onu.olt_rx_power}]})
+        if live:
             await bus.publish({"type": "counts", "olt_id": onu.olt_id,
                                "counts": (await sync.counts_for(s, onu.olt_id)).get(onu.olt_id)})
     return res
 
 
+def _merge_cli_onu_rx(
+    rx: dict[tuple[int, ...], tuple[float | None, float | None]],
+    cli_rx: dict[tuple[int, ...], tuple[float | None, float | None]],
+) -> None:
+    for key, (onu_rx, _) in cli_rx.items():
+        previous_onu_rx, olt_rx = rx.get(key, (None, None))
+        rx[key] = (previous_onu_rx if previous_onu_rx is not None else onu_rx, olt_rx)
+
+
+@router.post("/onus/live-refresh")
+async def live_refresh_onus(request: Request, olt_id: int = Query(...),
+                            slot: Optional[int] = Query(None), pon: Optional[int] = Query(None),
+                            cli_ids: list[int] = Query([]),
+                            diagnostics: bool = Query(False),
+                            s: AsyncSession = Depends(get_session)):
+    allowed_olt_ids = getattr(request.state, "allowed_olt_ids", None)
+    if allowed_olt_ids is not None and olt_id not in allowed_olt_ids:
+        raise HTTPException(403, "OLT is not available to this account.")
+
+    olt = await s.get(OLT, olt_id)
+    if not olt:
+        raise HTTPException(404, "OLT not found")
+
+    conditions = [ONU.olt_id == olt_id, ONU.hidden_duplicate.is_(False)]
+    if slot is not None:
+        conditions.append(ONU.slot == slot)
+    if pon is not None:
+        conditions.append(ONU.pon == pon)
+    if diagnostics and not cli_ids:
+        return {"updated": 0, "changes": []}
+    if cli_ids:
+        conditions.append(ONU.id.in_(cli_ids))
+    onus = (await s.scalars(select(ONU).where(*conditions))).all()
+    if not onus:
+        return {"updated": 0, "changes": []}
+
+    states: dict[tuple[int, ...], tuple[str, str]] = {}
+    rx: dict[tuple[int, ...], tuple[float | None, float | None]] = {}
+    if olt.vendor == "zte":
+        conn = zte.conn_from_row(olt)
+        snmp_error = ""
+        if not diagnostics:
+            try:
+                states, rx = await zte.poll_snmp(conn)
+            except Exception as exc:
+                snmp_error = str(exc) or exc.__class__.__name__
+
+        cli_ids_set = set(cli_ids)
+        cli_scope = onus
+        if cli_ids_set:
+            cli_scope = [onu for onu in onus if onu.id in cli_ids_set]
+        ports = sorted({(onu.shelf, onu.slot, onu.pon) for onu in cli_scope})
+        if ports:
+            try:
+                if diagnostics:
+                    cli_states, cli_optics = await zte.live_poll_cli_port(
+                        conn, ports, [(onu.shelf, onu.slot, onu.pon, onu.onu_number) for onu in cli_scope],
+                    )
+                    cli_rx = {
+                        key: (values.get("onu_rx"), values.get("olt_rx"))
+                        for key, values in cli_optics.items()
+                    }
+                else:
+                    cli_states, cli_rx = await zte.live_poll_cli_batch(conn, ports)
+            except BusyError as exc:
+                if diagnostics:
+                    raise HTTPException(409, str(exc))
+                if snmp_error:
+                    raise HTTPException(409, str(exc))
+                log.warning("Live CLI refresh skipped for %s: %s", olt.name, exc)
+                cli_states, cli_rx = {}, {}
+            except (TelnetError, asyncio.TimeoutError, OSError) as exc:
+                if diagnostics:
+                    raise HTTPException(502, f"Live diagnostic refresh failed: {exc}")
+                if snmp_error:
+                    raise HTTPException(
+                        502, f"Live ONU refresh failed (SNMP: {snmp_error}; CLI: {exc})"
+                    )
+                log.warning("Live CLI refresh failed for %s; using SNMP readings: %s", olt.name, exc)
+                cli_states, cli_rx = {}, {}
+            states.update(cli_states)
+            if diagnostics:
+                rx.update(cli_rx)
+            else:
+                _merge_cli_onu_rx(rx, cli_rx)
+    elif olt.vendor == "hioso":
+        try:
+            data = await hioso.read_onus(hioso.client_from_row(olt))
+        except SnmpError as exc:
+            raise HTTPException(502, f"HIOSO SNMP read failed: {exc}")
+        states = {
+            key: (("online" if item.get("state") == "1" else
+                   "offline" if item.get("state") == "2" else "unknown"),
+                  item.get("state", ""))
+            for key, item in data.items()
+        }
+        rx = {}
+        for key, item in data.items():
+            try:
+                value = float(item.get("rx", ""))
+            except (TypeError, ValueError):
+                value = None
+            if value == 0:
+                value = None
+            rx[key] = (value, None)
+    elif olt.vendor == "cdata":
+        try:
+            data = await cdata.read_onus(cdata.client_from_row(olt))
+        except SnmpError as exc:
+            raise HTTPException(502, f"C-Data SNMP read failed: {exc}")
+        states = {
+            (0, key[0], key[1], key[2]): (("online" if item.get("state") == "1" else
+                                           "offline" if item.get("state") == "2" else "unknown"),
+                                          item.get("state", ""))
+            for key, item in data.items()
+        }
+        rx = {}
+        for key, item in data.items():
+            try:
+                value = float(item.get("rx", ""))
+            except (TypeError, ValueError):
+                value = None
+            if value == 0:
+                value = None
+            rx[(0, key[0], key[1], key[2])] = (value, None)
+    else:
+        raise HTTPException(409, f"Live ONU refresh is not supported for vendor {olt.vendor}.")
+
+    now = utcnow()
+    changes = []
+    published_changes = []
+    counts_changed = False
+    for onu in onus:
+        dirty = False
+        state = None
+        if olt.vendor == "zte":
+            key = (onu.shelf, onu.slot, onu.pon, onu.onu_number)
+        elif olt.vendor == "hioso":
+            hioso_key = (onu.pon, onu.onu_number)
+            key = hioso_key
+            state = states.get(hioso_key)
+        else:
+            key = (0, onu.slot, onu.pon, onu.onu_number)
+
+        if olt.vendor != "hioso":
+            state = states.get(key)
+        if state:
+            status, phase = state
+            status = sync.effective_status(status, rx.get(key))
+            if onu.status != status or onu.phase_state != phase:
+                onu.status, onu.phase_state, onu.status_changed_at = status, phase, now
+                dirty = True
+                counts_changed = True
+
+        if key in rx:
+            onu_rx, olt_rx = rx[key]
+            if onu_rx is not None and onu.rx_power != onu_rx:
+                onu.rx_power = onu_rx
+                dirty = True
+            if olt_rx is not None and onu.olt_rx_power != olt_rx:
+                onu.olt_rx_power = olt_rx
+                dirty = True
+        change = {"id": onu.id, "status": onu.status, "phase_state": onu.phase_state,
+                  "rx_power": onu.rx_power, "olt_rx_power": onu.olt_rx_power}
+        changes.append(change)
+        if dirty:
+            onu.updated_at = now
+            published_changes.append(change)
+
+    if published_changes:
+        await s.commit()
+        for i in range(0, len(published_changes), 200):
+            await bus.publish({"type": "onus", "olt_id": olt_id, "changes": published_changes[i:i + 200]})
+        if counts_changed:
+            await bus.publish({"type": "counts", "olt_id": olt_id,
+                               "counts": (await sync.counts_for(s, olt_id)).get(olt_id)})
+    return {"updated": len(published_changes), "changes": changes}
+
+
 @router.get("/onus/{onu_id}/mac")
 async def onu_mac(onu_id: int, s: AsyncSession = Depends(get_session)):
-    onu, _, conn, key = await _onu_ctx(s, onu_id)
-    mac = await _guard(zte.read_onu_mac(conn, key))
+    onu, olt, conn, key = await _onu_ctx(s, onu_id)
+    async with zte.links.interactive(olt.id):
+        mac = await _guard(zte.read_onu_mac(conn, key))
     if mac["ok"] and await sync.store_onu_macs(s, onu.id, mac["rows"]):
         onu.updated_at = utcnow()
         await s.commit()
@@ -609,3 +812,98 @@ async def websocket_events(ws: WebSocket):
             recv.cancel()
             if get and not get.done():
                 get.cancel()
+
+
+@ws_router.websocket("/ws/olts/{olt_id}/telnet")
+async def websocket_olt_telnet(ws: WebSocket, olt_id: int):
+    user_id = ws.session.get("user_id")
+    if not user_id:
+        await ws.close(code=4401)
+        return
+    origin = ws.headers.get("origin")
+    if origin and urlparse(origin).netloc != ws.headers.get("host"):
+        await ws.close(code=4403)
+        return
+    async with SessionLocal() as session:
+        user = await session.get(User, user_id)
+        olt = await session.get(OLT, olt_id)
+        if not user:
+            await ws.close(code=4401)
+            return
+        if user.role != "administrator":
+            await ws.close(code=4403)
+            return
+        if not olt:
+            await ws.close(code=4404)
+            return
+        host, port, username = olt.ip, olt.telnet_port, olt.telnet_user
+        try:
+            password = dec(olt.telnet_pass_enc)
+            enable_password = dec(olt.enable_pass_enc)
+        except ValueError:
+            await ws.close(code=1011, reason="Could not decrypt OLT Telnet credentials")
+            return
+        olt_name = olt.name
+    if not username or not password:
+        await ws.close(code=4409, reason="Telnet credentials are not configured")
+        return
+
+    await ws.accept()
+    telnet = TelnetSession(host, port, settings.telnet_timeout)
+    receive_task = None
+    read_task = None
+    try:
+        await telnet.login(username, password, enable_password)
+        await ws.send_json({
+            "type": "connected",
+            "message": f"Connected to {olt_name} in enable mode.",
+            "prompt": telnet.prompt,
+        })
+        last_activity = asyncio.get_running_loop().time()
+        receive_task = asyncio.create_task(ws.receive_text())
+        read_task = asyncio.create_task(telnet.read_terminal())
+        while True:
+            idle_left = settings.telnet_idle_close - (asyncio.get_running_loop().time() - last_activity)
+            if idle_left <= 0:
+                await ws.send_json({"type": "error", "message": "Terminal closed after being idle."})
+                break
+            done, _ = await asyncio.wait(
+                {receive_task, read_task}, timeout=min(1, idle_left),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                continue
+            if receive_task in done:
+                data = receive_task.result()
+                if len(data) > 4096:
+                    await ws.send_json({"type": "notice", "message": "Keyboard input is limited to 4096 characters at a time."})
+                else:
+                    await telnet.send_terminal_data(data)
+                    last_activity = asyncio.get_running_loop().time()
+                receive_task = asyncio.create_task(ws.receive_text())
+            if read_task in done:
+                try:
+                    output = read_task.result()
+                except asyncio.TimeoutError:
+                    output = ""
+                if output:
+                    await ws.send_json({"type": "output", "text": output})
+                    last_activity = asyncio.get_running_loop().time()
+                read_task = asyncio.create_task(telnet.read_terminal())
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        log.warning("Web Telnet session for OLT %s ended: %s", olt_id, exc)
+        try:
+            await ws.send_json({"type": "error", "message": str(exc) or exc.__class__.__name__})
+        except Exception:
+            pass
+    finally:
+        for task in (receive_task, read_task):
+            if task and not task.done():
+                task.cancel()
+        await telnet.close()
+        try:
+            await ws.close()
+        except Exception:
+            pass

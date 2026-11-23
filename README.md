@@ -1,4 +1,4 @@
-# ControlOLT Manager v1.4
+# ControlOLT Manager v1.5
 
 ControlOLT Manager is a web application for monitoring and managing ZTE Optical Line Terminals (OLTs), including the
 C300, C320, C600, C620, C650, and C680 families. It collects OLT and ONU information over SNMP and Telnet, synchronizes
@@ -31,6 +31,13 @@ This folder is a standalone installation package. It contains the application so
 file, and runtime Python dependencies. It intentionally does not include databases, credentials, generated secrets,
 virtual environments, Docker files, or development tests.
 
+## Screenshots
+
+The sample below shows the Unconfigured ONUs page during a scan. It contains no customer identifiers or OLT credentials;
+live scan results depend on the OLTs configured in your installation.
+
+![Unconfigured ONUs page](docs/screenshots/unconfigured-onus.png)
+
 ## Features
 
 - Monitor ONU connectivity, optical levels, and OLT health.
@@ -38,9 +45,9 @@ virtual environments, Docker files, or development tests.
 - Search configured ONUs by serial number, MAC address, name, address, contact, PPPoE username, or external ID.
 - Manage ONU registration, rename, reboot, mode, Ethernet ports, speed profiles, VLANs, and other supported operations. ONU details provide one **Enable / Disable ONU** button; choose the desired action and confirm to apply it directly, without waiting for an initial Ethernet-state check or reviewing a command preview. **Resync config** previews and confirms an ONU reboot so the OLT can reapply its currently stored configuration, then reads the live ONU configuration into the dashboard. It does not recreate configuration missing from the OLT.
 - Replace a registered ONU's serial number from its detail page by entering the new SN manually; the current service configuration is captured, the ONU is re-registered with the new SN at the same ONU index, and the captured settings are restored and saved to OLT memory.
-- Register ONUs in bridge mode for PPPoE configured locally through the ONU web interface; the OLT carries the selected VLAN without storing PPPoE credentials.
+- Register ONUs in bridge mode for PPPoE configured locally through the ONU web interface, or in routing mode with PPPoE credentials provisioned on the ONU.
 - Manually move a bridge ONU to another PON on the same OLT by scanning its newly detected PON in Unconfigured; cross-OLT moves require deleting the old registration first, then authorizing the ONU on the new OLT.
-- View traffic graphs per PON/uplink port, plus signal and ONU status graphs; review an audit log of OLT changes.
+- View traffic graphs per PON/uplink port, average optical Rx/Tx per PON interface, and ONU status; review an audit log of OLT changes. ZTE Tx averages are sampled from CLI attenuation data at the configured `CLI_RX_EVERY` cadence.
 - View ODB coverage points on a map, manage ODB coordinates, and import ODB CSV data
   (`Name`, `Zone` optional, `Latitude`, `Longitude`) from Settings > ODB.
 - Manage administrator, read-only, and OLT-limited accounts. Read-only users can view Configured and Diagnostics.
@@ -83,6 +90,30 @@ re-registration or verification fails, it attempts to restore the previous seria
 
 SQLite is the default database for evaluation or small installations. PostgreSQL is supported and recommended for
 production or larger deployments; the `asyncpg` driver is included in `requirements.txt`. Redis is optional.
+
+## Quick start from GitHub (SQLite)
+
+Replace `YOUR_GITHUB_OWNER` and `YOUR_REPOSITORY` with the GitHub account and repository name. This quick start is
+intended for evaluation or development on a trusted machine; use the systemd/PostgreSQL deployment below for a
+persistent server.
+
+```bash
+git clone https://github.com/YOUR_GITHUB_OWNER/YOUR_REPOSITORY.git contrololt
+cd contrololt
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+export ADMIN_USER=admin
+export ADMIN_PASS="$(python -c 'import secrets; print(secrets.token_urlsafe(18))')"
+printf 'Initial admin password: %s\n' "$ADMIN_PASS"
+uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+Open `http://127.0.0.1:8000` and sign in with the generated password. SQLite and the generated application secret are
+created under `data/`; keep that directory for restarts and back it up. The `.gitignore` excludes the database and
+generated secrets. Do not commit `.env` files; the application reads settings from environment variables, not from
+`.env` automatically. Install Net-SNMP (`snmpget` and `snmpbulkwalk`) if you will poll OLTs over SNMP.
 
 ## Install on Linux (Ubuntu/Debian)
 
@@ -242,7 +273,7 @@ duration, and tune polling/retention before onboarding all 50 OLTs. Keep suffici
 |---|---|---|
 | OLT/ONU interface names | `gpon-olt_1/2/3`, `gpon-onu_1/2/3:4` | `gpon_olt-1/2/3`, `gpon_onu-1/2/3:4`; service port `vport-1/2/3.4:1` |
 | Bridging service | `service INT gemport 1 vlan V` | `service INT gemport 1 cos 0 vlan V` |
-| PPPoE routing | Flow/PPPoE configuration | `service` and `wan-ip ipv4 mode pppoe`; requires the `PPPoE` VLAN profile |
+| PPPoE routing | Flow/PPPoE configuration | `service`, `wan-ip ipv4 mode pppoe`, and WAN host binding; requires the `PPPoE` VLAN profile. Registration also applies the selected download traffic policy under the vport. |
 | MAC address command | `show mac gpon onu <onu-if>` | `show mac interface <vport-if>` |
 
 Firmware output and available commands may vary. Review commands and test changes on a lab ONU before enabling writes on
@@ -256,6 +287,8 @@ Newly registered ONUs are provisioned with web management enabled using
 `security-mgmt 212 state enable mode forward protocol web`. This registration command is included for both CLI families;
 OLT firmware that uses a different `security-mgmt` syntax can override `reg_web_mgmt` per family in `data/profiles.json`.
 ONU registration and dashboard renames set both the OLT `name` and `description` to the same value.
+Replace SN reads the PON registration with the profile's `olt_cfg_cmd` (C6xx defaults to
+`show running-config-interface {olt_if}`); override it in `data/profiles.json` if firmware syntax differs.
 
 ## Security
 

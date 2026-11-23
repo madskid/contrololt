@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Web Telnet · ControlOLT</title>
+  <link rel="stylesheet" href="/static/app.css?v=20261123-webterminal2">
+</head>
+<body class="web-terminal-page">
+  <main id="web-terminal" class="web-terminal" tabindex="0" contenteditable="true" spellcheck="false" aria-label="OLT Telnet terminal">
+    <pre id="terminal-output" class="out" aria-live="polite"></pre>
+  </main>
+  <script>window.OLT_TELNET_ID = {{ olt_id|tojson }};</script>
+  <script src="/static/telnet.js?v=20261123-3"></script>
+</body>
+</html>

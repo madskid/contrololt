@@ -4,11 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% block title %}ControlOLT{% endblock %}</title>
-<link rel="stylesheet" href="/static/app.css?v=20261109-hioso1">
+<link rel="stylesheet" href="/static/app.css?v=20261123-responsive-olt-list1">
 </head>
 <body>
-<header class="top">
+<header class="top" id="site-header">
   <a class="brand" href="/configured" aria-label="ControlOLT home">ControlOLT</a>
+  <button id="mobile-nav-toggle" class="mobile-nav-toggle" type="button" aria-expanded="false" aria-controls="site-menu" aria-label="Open navigation menu">☰</button>
+  <div id="site-menu" class="top-menu">
   <nav>
     {% if user_role == "administrator" %}<a href="/unconfigured" class="{{ 'on' if active == 'unconfigured' }}">Unconfigured</a>{% endif %}
     <a href="/configured" class="{{ 'on' if active == 'configured' }}">Configured</a>
@@ -29,16 +31,18 @@
       </div></div>
     {% endif %}
   </nav>
-  <span class="grow"></span>
-  <span id="ws-dot" class="dot off" title="Realtime"></span><span id="ws-text" class="muted small">offline</span>
-  <span class="muted small">{{ "Read only" if user_role == "read_only" else "OLT limited" if user_role == "olt_limited" else "Administrator" }}</span>
-  <form method="post" action="/logout" class="inline"><button class="link">Log out ({{ user }})</button></form>
+  <div class="top-meta">
+    <span id="ws-dot" class="dot off" title="Realtime"></span><span id="ws-text" class="muted small">offline</span>
+    <span class="muted small">{{ "Read only" if user_role == "read_only" else "OLT limited" if user_role == "olt_limited" else "Administrator" }}</span>
+    <form method="post" action="/logout" class="inline"><button class="link">Log out ({{ user }})</button></form>
+  </div>
+  </div>
 </header>
 <main>{% block content %}{% endblock %}</main>
-<footer class="foot">ControlOLT v1.4</footer>
+<footer class="foot">ControlOLT v1.5</footer>
 <dialog id="plan-dialog"></dialog>
 <div id="toast"></div>
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v=20261123-responsive-nav1"></script>
 <script src="/static/plan.js?v=20261108-2"></script>
 <script>window.USER_ROLE = {{ user_role|tojson }}; window.CURRENT_USER = {{ user|tojson }};</script>
 {% block scripts %}{% endblock %}

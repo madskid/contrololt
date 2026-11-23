@@ -1,4 +1,4 @@
-// OLT-level graphs: uplink/PON traffic (IF-MIB), average signal per PON, and ONU status. Sampled every 5 minutes.
+// OLT-level graphs: uplink/PON traffic (IF-MIB), average PON optical power, and ONU status.
 const COLORS = ["#2457d6", "#16a34a", "#d97706", "#dc2626", "#7c3aed", "#0891b2"];
 const Q = new URLSearchParams(location.search);
 let tab = Q.get("tab") || "olt";
@@ -22,9 +22,15 @@ function lineChart(cv, series, unit) {
   series.forEach((s, i) => { if (!s.pts.length) return; g.strokeStyle = s.color || COLORS[i % COLORS.length]; g.lineWidth = 1.6 * dpr; g.beginPath();
     s.pts.forEach((p, j) => { const x = X(new Date(p[0]).getTime()), y = Y(p[1]); j ? g.lineTo(x, y) : g.moveTo(x, y); }); g.stroke(); });
 }
-function addChart(title, series, unit) {
+function addChart(title, series, unit, showCurrent = false) {
   const d = document.createElement("div"); d.className = "chart";
-  d.innerHTML = `<h4>${esc(title)}</h4><canvas></canvas><div class="legend">${series.map((s, i) => `<span style="color:${s.color || COLORS[i % COLORS.length]}">● ${esc(s.name)}</span>`).join("")}</div>`;
+  d.innerHTML = `<h4>${esc(title)}</h4><canvas></canvas><div class="legend">${series.map((s, i) => {
+    const latest = s.pts.length ? s.pts[s.pts.length - 1][1] : null;
+    const label = showCurrent
+      ? `${s.name}: ${latest == null ? "—" : `${fmtVal(latest, unit)} ${unit}`}`
+      : s.name;
+    return `<span style="color:${s.color || COLORS[i % COLORS.length]}">● ${esc(label)}</span>`;
+  }).join("")}</div>`;
   $("#grid").appendChild(d); lineChart($("canvas", d), series, unit);
 }
 const get = async metric => (await api(`/api/graphs?olt_id=${$("#olt").value}&metric=${metric}&hours=${$("#hours").value}`)).series;
@@ -74,9 +80,14 @@ async function render() {
         return Object.entries(m).sort().map(([t, v]) => [t, v]); };
       addChart("Total traffic uplink", [{name: "In", pts: sum(i)}, {name: "Out", pts: sum(o)}], "bps");
     } else if (tab === "signal") {
-      const s = await get("pon_rx");
-      Object.keys(s).sort(natural).forEach(k => addChart(`PON ${k} — average ONU Rx (dBm)`, [{name: "Rx avg", pts: s[k]}], "dBm"));
-      if (!Object.keys(s).length) grid.innerHTML = '<div class="card pad muted">No data yet.</div>';
+      const [rx, oltTx, onuTx] = await Promise.all([get("pon_rx"), get("pon_olt_tx"), get("pon_onu_tx")]);
+      const keys = [...new Set([...Object.keys(rx), ...Object.keys(oltTx), ...Object.keys(onuTx)])].sort(natural);
+      keys.forEach(k => addChart(`PON ${k} — average optical power (dBm)`, [
+        {name: "Rx avg", color: "#2457d6", pts: rx[k] || []},
+        {name: "OLT Tx avg", color: "#16a34a", pts: oltTx[k] || []},
+        {name: "ONU Tx avg", color: "#d97706", pts: onuTx[k] || []},
+      ], "dBm", true));
+      if (!keys.length) grid.innerHTML = '<div class="card pad muted">No data yet.</div>';
     } else if (tab === "status") {
       const s = await get("onu_status"), col = {online: "#16a34a", offline: "#8b93a5", los: "#dc2626", power_fail: "#d97706"};
       addChart("ONU count by status", Object.keys(s).map(k => ({name: LABEL[k] || k, color: col[k], pts: s[k]})), "count");

@@ -35,7 +35,7 @@ async def lifespan(app: FastAPI):
     await zte.links.close_all()
 
 
-app = FastAPI(title="ControlOLT", version="1.4", lifespan=lifespan)
+app = FastAPI(title="ControlOLT", version="1.5", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(BASE / "static")), name="static")
 app.include_router(api.router)
 app.include_router(api_master.router)
@@ -206,6 +206,11 @@ async def onus_old():
 @app.get("/olts/{olt_id}", response_class=HTMLResponse)
 async def olt_page(request: Request, olt_id: int):
     return _page(request, "olt.html", olt_id=olt_id, active="settings")
+
+
+@app.get("/olts/{olt_id}/telnet", response_class=HTMLResponse)
+async def olt_telnet_page(request: Request, olt_id: int):
+    return _page(request, "telnet.html", olt_id=olt_id, active="settings")
 
 
 @app.get("/onus/{onu_id}", response_class=HTMLResponse)

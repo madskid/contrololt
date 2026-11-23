@@ -6,7 +6,7 @@
   <input id="f-q" placeholder="Name, IP, model" class="grow">
   <select id="f-status"><option value="">All statuses</option><option value="online">Online</option><option value="offline">Offline</option><option value="syncing">Syncing</option><option value="pending">Pending</option></select>
 </div>
-<div class="card scroll">
+<div class="card scroll olt-list-card">
   <table id="olt-table">
     <thead><tr><th>ID</th><th>Status</th><th>Name</th><th>OLT IP</th><th>TCP</th><th>UDP</th><th>Hardware</th><th>SW</th><th>ONU</th><th>Write</th><th>Last poll</th><th>Config saved</th><th></th></tr></thead>
     <tbody></tbody>
@@ -44,4 +44,4 @@
   </form>
 </dialog>
 {% endblock %}
-{% block scripts %}<script src="/static/olts.js?v=20261116-router-link1"></script>{% endblock %}
+{% block scripts %}<script src="/static/olts.js?v=20261123-actions2"></script>{% endblock %}
