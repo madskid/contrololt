@@ -1,63 +1,179 @@
 const id = window.ONU_ID, loaded = {};
-let timer = null, last = null, series = {in: [], out: []}, signalSeries = [], statusRequest = 0, statusRequestActive = false;
+let timer = null, last = null, trafficPollActive = false, series = {in: [], out: []};
+let signalSamples = [], signalDialogSamples = [], signalPreviewRequest = 0, signalHistoryRequest = 0;
+let statusRequest = 0, statusRequestActive = false;
 let currentOnu = null;
 let headerWanRefreshInProgress = false;
 let onuMacRequest = null, onuMacValue = null, onuMacFetchedAt = 0;
 let headerRxWarn = -30, headerRxCrit = -32;
 const onuOpticalValue = (status, value) => {
   const effectiveStatus = status === "unknown" ? currentOnu?.status || status : status;
-  if (effectiveStatus === "power_fail") return null;
+  if (effectiveStatus === "los" || effectiveStatus === "power_fail") return null;
   return currentOnu?.olt?.vendor === "zte" ? value : opticalValue(effectiveStatus, value);
 };
 const fmtBps = v => v == null ? "—" : v >= 1e9 ? (v / 1e9).toFixed(2) + " Gbps" : v >= 1e6 ? (v / 1e6).toFixed(2) + " Mbps" : v >= 1e3 ? (v / 1e3).toFixed(1) + " kbps" : v + " bps";
 const dbm = v => v == null ? "—" : v.toFixed(2) + " dBm";
 const pre = t => `<pre class="out">${esc(t || "(empty output)")}</pre>`;
 function updateHeaderStatus(status, phase, optical) {
-  if (!$("#onu-header-badge")) return;
-  $("#onu-header-badge").innerHTML = badge(status);
-  $("#onu-header-phase").textContent = phase || "—";
-  $("#onu-header-rx").innerHTML =
-    `${rx(onuOpticalValue(status, optical.onu_rx), headerRxWarn, headerRxCrit)} / ${rx(onuOpticalValue(status, optical.olt_rx), headerRxWarn, headerRxCrit)} dBm`;
-  recordSignal(onuOpticalValue(status, optical.olt_rx));
+  const badgeElement = $("#onu-header-badge");
+  if (badgeElement) badgeElement.innerHTML = badge(status);
+  const phaseElement = $("#onu-header-phase");
+  if (phaseElement) phaseElement.textContent = phase || "—";
+  const onuRx = onuOpticalValue(status, optical.onu_rx);
+  const oltRx = onuOpticalValue(status, optical.olt_rx);
+  const headerRx = $("#onu-header-rx");
+  if (headerRx) {
+    headerRx.innerHTML =
+      `${rx(onuRx, headerRxWarn, headerRxCrit)} / ${rx(oltRx, headerRxWarn, headerRxCrit)} dBm`;
+  }
+  updateSignalReadings(onuRx, oltRx);
 }
 
-function recordSignal(value) {
-  if (value == null) return;
-  signalSeries.push({value, time: Date.now()});
-  signalSeries = signalSeries.slice(-60);
-  renderSignal();
+function updateSignalReadings(onuRx, oltRx) {
+  const onuValue = $("#signal-onu-rx");
+  const oltValue = $("#signal-olt-rx");
+  if (onuValue) onuValue.textContent = dbm(onuRx);
+  if (oltValue) oltValue.textContent = dbm(oltRx);
 }
 
-function renderSignal() {
-  if (!$("#signal-current")) return;
-  const latest = signalSeries.at(-1).value, peak = Math.max(...signalSeries.map(p => p.value));
-  $("#signal-current").textContent = `${latest.toFixed(2)} dBm`;
-  $("#signal-peak").textContent = `${peak.toFixed(2)} dBm`;
-  drawSignal();
-}
-
-function drawSignal() {
-  const cv = $("#signal-cv");
-  if (!cv) return;
-  const dpr = devicePixelRatio || 1, w = cv.clientWidth * dpr, h = cv.clientHeight * dpr;
-  cv.width = w; cv.height = h;
-  const g = cv.getContext("2d");
+function drawSignalGraph(canvas, samples) {
+  if (!canvas) return;
+  const dpr = devicePixelRatio || 1, w = canvas.clientWidth * dpr, h = canvas.clientHeight * dpr;
+  if (!w || !h) return;
+  canvas.width = w;
+  canvas.height = h;
+  const g = canvas.getContext("2d");
   g.clearRect(0, 0, w, h);
-  if (signalSeries.length < 1) return;
-  const values = signalSeries.map(p => p.value), min = Math.min(...values) - 2, max = Math.max(...values) + 2;
-  g.strokeStyle = "#d97706"; g.lineWidth = 2 * dpr; g.beginPath();
-  signalSeries.forEach((p, i) => {
-    const x = i / Math.max(1, signalSeries.length - 1) * w;
-    const y = h - (p.value - min) / (max - min) * (h - 10 * dpr) - 5 * dpr;
-    i ? g.lineTo(x, y) : g.moveTo(x, y);
-  });
-  g.stroke();
+  const values = samples.flatMap(sample => [sample.onu_rx, sample.olt_rx])
+    .filter(value => typeof value === "number" && Number.isFinite(value));
+  if (!values.length) return;
+  const min = Math.floor(Math.min(...values) - 1), max = Math.ceil(Math.max(...values) + 1);
+  const left = 34 * dpr, right = 8 * dpr, top = 8 * dpr, bottom = 22 * dpr;
+  g.font = `${10 * dpr}px sans-serif`;
+  g.textAlign = "right";
+  g.textBaseline = "middle";
+  g.strokeStyle = "#dee2e6";
+  g.fillStyle = "#6c757d";
+  g.lineWidth = dpr;
+  for (let i = 0; i <= 4; i++) {
+    const y = top + (h - top - bottom) * i / 4;
+    g.beginPath();
+    g.moveTo(left, y);
+    g.lineTo(w - right, y);
+    g.stroke();
+    g.fillText((max - (max - min) * i / 4).toFixed(0), left - 5 * dpr, y);
+  }
+  const start = Date.parse(samples[0]?.time || "");
+  const end = Date.parse(samples.at(-1)?.time || "");
+  g.fillStyle = "#6c757d";
+  g.textBaseline = "bottom";
+  g.textAlign = "left";
+  g.fillText(Number.isFinite(start) ? new Date(start).toLocaleString() : "", left, h - 2 * dpr);
+  g.textAlign = "right";
+  g.fillText(Number.isFinite(end) ? new Date(end).toLocaleString() : "", w - right, h - 2 * dpr);
+  for (const [field, color] of [["onu_rx", "#2457d6"], ["olt_rx", "#d97706"]]) {
+    let active = false;
+    g.beginPath();
+    g.strokeStyle = color;
+    g.lineWidth = 2 * dpr;
+    for (const sample of samples) {
+      const value = sample[field], time = Date.parse(sample.time);
+      if (typeof value !== "number" || !Number.isFinite(value)) {
+        active = false;
+        continue;
+      }
+      const x = left + (w - left - right) * (end > start ? (time - start) / (end - start) : 0.5);
+      const y = top + (h - top - bottom) * (max - value) / Math.max(1, max - min);
+      if (active) g.lineTo(x, y);
+      else { g.moveTo(x, y); active = true; }
+    }
+    g.stroke();
+  }
 }
 
-async function refreshHeaderStatus() {
-  const r = await api(`/api/onus/${id}/status?summary=true`);
+function renderSignalHistory() {
+  drawSignalGraph($("#signal-history-preview"), signalSamples);
+  drawSignalGraph($("#signal-history-chart"), signalDialogSamples);
+}
+
+async function loadSignalHistory(hours = 24, dialog = false) {
+  const request = dialog ? ++signalHistoryRequest : ++signalPreviewRequest;
+  const requestIsCurrent = () => request === (dialog ? signalHistoryRequest : signalPreviewRequest);
+  const status = $(dialog ? "#signal-history-dialog-status" : "#signal-history-status");
+  if (status) status.textContent = "Loading stored signal samples…";
+  try {
+    const result = await api(`/api/onus/${id}/signal-history?hours=${hours}`);
+    if (!requestIsCurrent()) return;
+    if (dialog) signalDialogSamples = result.samples;
+    else signalSamples = result.samples;
+    renderSignalHistory();
+    const displayedSamples = dialog ? signalDialogSamples : signalSamples;
+    const message = displayedSamples.length
+      ? `${displayedSamples.length} samples · saved every 5 minutes`
+      : "No stored signal samples in this period yet.";
+    if (status) status.textContent = message;
+  } catch (error) {
+    if (!requestIsCurrent()) return;
+    if (status) status.textContent = `Signal history unavailable: ${error.message}`;
+  }
+}
+
+function openSignalHistory() {
+  const dialog = $("#signal-history-dialog");
+  dialog.innerHTML = `<div class="stack">
+    <div class="row between"><h3>Optical signal history</h3><button type="button" class="sm" id="signal-history-close">Close</button></div>
+    <div class="row gap"><button type="button" class="sm active" data-hours="24">Last 24 hours</button>
+      <button type="button" class="sm" data-hours="168">Last 7 days</button></div>
+    <div class="chart signal-history-chart-card">
+      <div class="legend"><span>ONU Rx</span><span>OLT Rx</span></div>
+      <canvas id="signal-history-chart"></canvas>
+      <p class="muted small" id="signal-history-dialog-status"></p>
+    </div>
+  </div>`;
+  $("#signal-history-close").onclick = () => dialog.close();
+  dialog.querySelectorAll("button[data-hours]").forEach(button => {
+    button.onclick = () => {
+      dialog.querySelectorAll("button[data-hours]").forEach(item => item.classList.toggle("active", item === button));
+      loadSignalHistory(Number(button.dataset.hours), true);
+    };
+  });
+  dialog.showModal();
+  renderSignalHistory();
+  loadSignalHistory(24, true);
+}
+
+function setupSignalPanel(onu) {
+  const panel = $("#signal-panel");
+  if (onu.olt.vendor !== "zte") {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+  panel.innerHTML = `<div class="row between"><h3>Optical signal</h3><span class="muted small">Live reading · history saved every 5 minutes</span></div>
+    <div class="signal-current-grid">
+      <div class="signal-stat"><span>ONU Rx</span><b id="signal-onu-rx">${dbm(onuOpticalValue(onu.status, onu.rx_power))}</b></div>
+      <div class="signal-stat"><span>OLT Rx</span><b id="signal-olt-rx">${dbm(onuOpticalValue(onu.status, onu.olt_rx_power))}</b></div>
+      <div class="signal-history-preview">
+        <div class="row between"><b>Signal history</b><span class="muted small">Last 24 hours · click graph to expand</span></div>
+        <button type="button" class="signal-history-trigger" id="signal-history-open" aria-label="Open optical signal history">
+          <canvas id="signal-history-preview"></canvas>
+        </button>
+        <div class="legend"><span>ONU Rx</span><span>OLT Rx</span></div>
+        <p class="muted small" id="signal-history-status">Loading stored signal samples…</p>
+      </div>
+    </div>`;
+  $("#signal-history-open").onclick = openSignalHistory;
+  updateSignalReadings(onuOpticalValue(onu.status, onu.rx_power), onuOpticalValue(onu.status, onu.olt_rx_power));
+  loadSignalHistory(24);
+}
+
+async function refreshHeaderStatus(fresh = false) {
+  const liveZte = fresh && currentOnu?.olt?.vendor === "zte";
+  const r = await api(`/api/onus/${id}/status${liveZte ? "" : "?summary=true"}`);
   updateHeaderStatus(r.status, r.phase_state, r.optical);
-  pollTraffic.lastSignal = Date.now();
+  if (liveZte && r.error && r.optical.onu_rx == null && r.optical.olt_rx == null) {
+    toast(`Live optical refresh incomplete: ${r.error}`, true);
+  }
 }
 
 function getOnuMac() {
@@ -77,6 +193,7 @@ async function header() {
   const oltLimited = window.USER_ROLE === "olt_limited";
   const o = await api(`/api/onus/${id}`);
   currentOnu = o;
+  setupSignalPanel(o);
   if (o.olt.vendor === "cdata") {
     headerRxWarn = o.olt.rx_warn ?? -30;
     headerRxCrit = o.olt.rx_crit ?? -32;
@@ -313,7 +430,7 @@ async function header() {
       toast("Saved");
     } catch (e) { toast(e.message, true);     }
   };
-  refreshHeaderStatus().catch(e => toast(`Live status refresh failed: ${e.message}`, true));
+  refreshHeaderStatus(true).catch(e => toast(`Live status refresh failed: ${e.message}`, true));
   loadHeaderWanIp();
 }
 function loading(el, msg = "Retrieving data from OLT…") { el.innerHTML = `<p class="muted">${msg}</p>`; }
@@ -460,8 +577,7 @@ function renderHeaderWanIps(result) {
   if (result.matches.length) {
     display.className = "";
     display.innerHTML = result.matches.map(match =>
-      `<a href="${esc(match.url)}" title="${esc(match.router)} · ${esc(match.username)}">${esc(match.ip)}</a>`).join("<br>") +
-      (result.errors.length ? '<br><small class="err">Some router data could not be refreshed.</small>' : "");
+      `<a href="${esc(match.url)}" title="${esc(match.router)} · ${esc(match.username)}">${esc(match.ip)}</a>`).join("<br>");
     return;
   }
   display.className = result.errors.length ? "err small" : "muted small";
@@ -492,7 +608,14 @@ function draw() {
   const cv = $("#cv"); if (!cv) return;
   const dpr = devicePixelRatio || 1, w = cv.clientWidth * dpr, h = cv.clientHeight * dpr; cv.width = w; cv.height = h;
   const g = cv.getContext("2d"), max = Math.max(1, ...series.in, ...series.out);
-  g.clearRect(0, 0, w, h); g.lineWidth = 2 * dpr;
+  g.clearRect(0, 0, w, h);
+  g.strokeStyle = "#dee2e6";
+  g.lineWidth = dpr;
+  for (let i = 1; i <= 3; i++) {
+    const y = h * i / 4;
+    g.beginPath(); g.moveTo(0, y); g.lineTo(w, y); g.stroke();
+  }
+  g.lineWidth = 2 * dpr;
   [["in", "#2457d6"], ["out", "#16a34a"]].forEach(([k, col]) => {
     g.strokeStyle = col; g.beginPath();
     series[k].forEach((v, i) => { const x = i / Math.max(1, 59) * w, y = h - (v / max) * (h - 10 * dpr) - 5 * dpr; i ? g.lineTo(x, y) : g.moveTo(x, y); });
@@ -500,6 +623,8 @@ function draw() {
   });
 }
 async function pollTraffic() {
+  if (trafficPollActive) return;
+  trafficPollActive = true;
   try {
     const r = await api(`/api/onus/${id}/traffic`), p = r.parsed; let inb = null, outb = null;
     if (p) {
@@ -513,30 +638,19 @@ async function pollTraffic() {
     $("#t-msg").innerHTML = p ? "" : '<span class="err">The parser did not recognize the output format — check the raw output and adjust the profile.</span>';
     $("#t-raw").textContent = `$ ${r.command}\n${r.raw}`; draw();
   } catch (e) { $("#t-msg").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
-  if (!pollTraffic.lastSignal || Date.now() - pollTraffic.lastSignal >= 60000) {
-    pollTraffic.lastSignal = Date.now();
-    try {
-      const status = await api(`/api/onus/${id}/status?summary=true`);
-      updateHeaderStatus(status.status, status.phase_state, status.optical);
-    } catch (e) {
-      $("#signal-msg").innerHTML = `<span class="err">${esc(e.message)}</span>`;
-    }
-  }
+  finally { trafficPollActive = false; }
 }
 function tabTraffic() {
   const el = $("#tab-traffic");
   if (!el.innerHTML) {
     el.innerHTML = `<div class="traffic-signal-grid">
-      <div class="chart"><div class="row between"><h4>ONU traffic</h4><span class="muted small">Every 10 seconds</span></div>
+      <div class="chart traffic-live-card"><div class="row between"><h4>ONU traffic</h4><span class="muted small">Every 3 seconds</span></div>
         <div class="traffic-values"><span>In <b id="t-in">—</b></span><span>Out <b id="t-out">—</b></span></div>
+        <div class="traffic-legend"><span>In</span><span>Out</span><span>Recent samples</span></div>
         <canvas id="cv"></canvas><div id="t-msg"></div><details><summary>Output traffic OLT</summary><pre class="out" id="t-raw"></pre></details></div>
-      <div class="chart"><div class="row between"><h4>Signal</h4><span class="muted small">Sample every 60 seconds</span></div>
-        <div class="traffic-values"><span>OLT Rx <b id="signal-current">—</b></span><span>Peak <b id="signal-peak">—</b></span></div>
-        <canvas id="signal-cv"></canvas><div id="signal-msg" class="muted small"></div></div>
     </div>`;
-    renderSignal();
   }
-  if (!timer) { pollTraffic(); timer = setInterval(pollTraffic, 10000); }
+  if (!timer) { pollTraffic(); timer = setInterval(pollTraffic, 3000); }
 }
 const MODE_KEY = {LAN: "lan", Access: "access", Hybrid: "hybrid", Trunk: "trunk", Transparent: "transparent"};
 async function tabEth() {
@@ -664,4 +778,5 @@ addEventListener("beforeunload", () => {
   clearInterval(timer);
   clearInterval(window.onuWanIpTimer);
 });
+addEventListener("resize", renderSignalHistory);
 header().catch(e => toast(e.message, true));

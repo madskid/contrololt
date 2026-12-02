@@ -1,5 +1,8 @@
-let F = null, ITEMS = [];
+let F = null, ITEMS = [], SCANNED_OLTS = 0;
+const PENDING_MOVE_KEYS = new Set();
 let matchError = "";
+const pendingMoveKey = item =>
+  `${item.olt_id}:${item.slot}:${item.pon}:${String(item.sn || "").trim().toUpperCase()}`;
 async function init() {
   F = await api("/api/filters");
   fillSelect($("#olt"), F.olts, "id", "name", "All OLTs");
@@ -21,9 +24,9 @@ function renderItems(scanned) {
   $("#tbl tbody").innerHTML = ITEMS.map((o, i) => {
     const sources = Array.isArray(o.registered_sources) ? o.registered_sources : [];
     const action = matchError ? "check" : sources.length ? "move" : "register";
-    const label = sources.length && !matchError ? "Move / delete first" : "Authorize";
-    return `<tr><td>${esc(o.olt_name)}</td><td>${o.slot}</td><td>${o.pon}</td><td>${esc(o.location)}</td>
-      <td><b>${esc(o.sn)}</b></td><td>${esc(o.state || o.model || "")}</td><td><button class="sm primary" data-i="${i}" data-act="${action}">${label}</button></td></tr>`;
+    const label = sources.length && !matchError ? "Move" : "Authorize";
+    return `<tr><td data-label="OLT">${esc(o.olt_name)}</td><td data-label="Board">${o.slot}</td><td data-label="Port">${o.pon}</td><td data-label="ONU index">${esc(o.location)}</td>
+      <td data-label="SN"><b>${esc(o.sn)}</b></td><td data-label="State">${esc(o.state || o.model || "")}</td><td data-label="Action"><button class="sm primary" data-i="${i}" data-act="${action}">${label}</button></td></tr>`;
   }).join("") || `<tr><td colspan="7" class="muted">No ONUs awaiting registration (${scanned} OLTs scanned).</td></tr>`;
 }
 
@@ -32,20 +35,50 @@ async function scan() {
   $("#errors").innerHTML = ""; $("#tbl tbody").innerHTML = "";
   try {
     const r = await api("/api/unconfigured" + (id ? `?olt_id=${id}` : ""));
-    ITEMS = r.items;
+    SCANNED_OLTS = r.scanned;
+    ITEMS = r.items.filter(item => !PENDING_MOVE_KEYS.has(pendingMoveKey(item)));
     matchError = "";
     try {
       await checkRegistered();
     } catch (error) {
       matchError = error.message;
     }
-    renderItems(r.scanned);
+    renderItems(SCANNED_OLTS);
     $("#errors").innerHTML = [...r.errors.map(e => `<div class="card pad err">${esc(e.olt)}: ${esc(e.error)}</div>`),
       ...(matchError ? [`<div class="card pad err" id="sn-match-error">Could not check whether scanned serial numbers are already registered: ${esc(matchError)}. Retry the SN check before choosing an action.</div>`] : [])].join("");
     $("#raw").textContent = Object.entries(r.raw).map(([k, v]) => `### ${k}\n${v}`).join("\n\n") || "(empty)";
   } catch (e) { toast(e.message, true); } finally { b.disabled = false; b.textContent = "Scan"; }
 }
 $("#scan").onclick = scan;
+
+async function monitorMoveJob(job, item) {
+  const started = Date.now();
+  const pendingKey = pendingMoveKey(item);
+  try {
+    let result;
+    do {
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      const jobs = await api("/api/onu-moves");
+      result = jobs.rows.find(row => row.id === job.id);
+      if (!result) throw new Error(`Move job ${job.id} is not in the latest job list. Check /api/onu-moves.`);
+      if (Date.now() - started > 180000) {
+        throw new Error(`Move job ${job.id} is still ${result.status}. Check the worker and verify the ONU on the OLT before retrying.`);
+      }
+    } while (result.status === "scheduled" || result.status === "running");
+
+    if (result.status !== "completed") {
+      PENDING_MOVE_KEYS.delete(pendingKey);
+      toast(result.result || `Move job ${job.id} failed.`, true);
+      await scan();
+      return;
+    }
+    PENDING_MOVE_KEYS.delete(pendingKey);
+    toast(`${job.sn} moved: ${job.source} → ${job.target}`);
+    await scan();
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
 
 function openMove(it) {
   const sources = it.registered_sources;
@@ -77,20 +110,43 @@ function openMove(it) {
     const source = sources[Number(form.elements.source_onu_id.value)];
     if (!source) return;
     const sameOlt = source.olt_id === it.olt_id;
-    const confirmation = sameOlt
-      ? `Move ${it.sn} from ${source.olt} ${source.slot}/${source.pon}:${source.onu_number} to ${it.olt_name} ${it.slot}/${it.pon} now?`
-      : `Delete ${it.sn} from the old OLT ${source.olt} ${source.slot}/${source.pon}:${source.onu_number}? You must authorize it separately on ${it.olt_name} afterward.`;
-    if (!confirm(confirmation)) return;
+    if (!sameOlt && !confirm(
+      `Delete ${it.sn} from the old OLT ${source.olt} ${source.slot}/${source.pon}:${source.onu_number}? You must authorize it separately on ${it.olt_name} afterward.`
+    )) return;
     submit.disabled = true;
     let deleteQueued = false;
+    let moveJobId = null;
+    let progressTimer = null;
     try {
       if (sameOlt) {
-        const job = await api("/api/onu-moves", {method: "POST", body: {
-          source_onu_id: source.id, target_olt_id: it.olt_id, target_slot: it.slot, target_pon: it.pon,
-        }});
-        toast(`${job.message} ${job.sn}: ${job.source} → ${job.target}`);
+        const preflightStarted = Date.now();
+        $("#move-cancel").disabled = true;
+        submit.textContent = "Reading source… 0s";
+        $("#move-notice").textContent = "Reading and validating the source ONU configuration. No OLT changes have been made yet.";
+        progressTimer = setInterval(() => {
+          const elapsed = Math.floor((Date.now() - preflightStarted) / 1000);
+          submit.textContent = `Reading source… ${elapsed}s`;
+          $("#move-notice").textContent =
+            `Reading and validating the source ONU configuration (${elapsed}s). No OLT changes have been made yet.`;
+        }, 1000);
+        let job;
+        try {
+          job = await api("/api/onu-moves", {method: "POST", body: {
+            source_onu_id: source.id, target_olt_id: it.olt_id, target_slot: it.slot, target_pon: it.pon,
+          }});
+        } finally {
+          clearInterval(progressTimer);
+          progressTimer = null;
+        }
+        moveJobId = job.id;
+        deleteQueued = true;
+        const key = pendingMoveKey(it);
+        PENDING_MOVE_KEYS.add(key);
+        ITEMS = ITEMS.filter(item => pendingMoveKey(item) !== key);
+        renderItems(SCANNED_OLTS);
         dlg.close();
-        await scan();
+        toast(`Move job ${job.id} started in background: ${job.sn} ${job.source} → ${job.target}`);
+        void monitorMoveJob(job, it);
         return;
       }
 
@@ -110,12 +166,18 @@ function openMove(it) {
       toast(`Old registration deleted. Scan and authorize ${it.sn} on ${it.olt_name}.`);
       await scan();
     } catch (error) {
-      toast(error.message, true);
-      $("#move-cancel").disabled = false;
+      clearInterval(progressTimer);
+      const message = error.message === "Method Not Allowed" && moveJobId
+        ? `Move job ${moveJobId} was submitted, but this server rejected the status check. Restart/update ControlOLT, then verify the job at /api/onu-moves before retrying.`
+        : error.message;
+      toast(message, true);
       if (deleteQueued) {
+        $("#move-cancel").disabled = false;
+        $("#move-cancel").textContent = "Close";
         submit.disabled = true;
-        submit.textContent = "Deletion processing — scan later";
+        submit.textContent = "Job submitted — do not retry";
       } else {
+        $("#move-cancel").disabled = false;
         updateMoveAction();
       }
     }
@@ -198,8 +260,11 @@ async function openRegister(it) {
     const submit = form.querySelector('button[type="submit"]');
     submit.disabled = true; submit.textContent = "Processing…";
     const ok = await executeAction({action: "register_onu", olt_id: it.olt_id,
-      params: {...v, slot: it.slot, pon: it.pon, sn: it.sn}, title: "ONU registration", onDone: () => scan()});
-    if (ok) dlg.close();
+      params: {...v, slot: it.slot, pon: it.pon, sn: it.sn}, title: "ONU registration"});
+    if (ok) {
+      dlg.close();
+      await scan();
+    }
     else { submit.disabled = false; submit.textContent = "Register ONU"; }
   };
   dlg.showModal();

@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import re
+import time
 from datetime import datetime
 from typing import Literal, Optional
 
@@ -22,6 +23,9 @@ from app.services import onu_moves, provision as V, sync
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_user)])
 log = logging.getLogger("smartolt.api_write")
+_LEGACY_PPPOE_PROFILE_CACHE: dict[tuple[int, int], tuple[float, str]] = {}
+_LEGACY_PPPOE_PROFILE_LOCKS: dict[int, asyncio.Lock] = {}
+_LEGACY_PPPOE_PROFILE_CACHE_TTL = 600
 Action = Literal["register_onu", "delete_onu", "reboot_onu", "repush_onu", "restore_onu", "disable_onu", "enable_onu",
                  "eth_state", "eth_config", "onu_mode", "pppoe_credentials", "apply_speed", "rename_onu",
                  "vlan_add", "uplink_vlan", "push_speed", "convert_tcont"]
@@ -75,14 +79,6 @@ def _replacement_serial(value: str) -> str:
     return V.serial(match.group(1))
 
 
-def _olt_sn_not_found(output: str) -> bool:
-    return bool(re.search(
-        r"\b(?:not found|does not exist|doesn't exist|not exist|no such (?:onu|serial|sn)|"
-        r"no (?:matching|related) (?:onu|serial|sn)|cannot find (?:onu|serial|sn))\b",
-        output, re.I,
-    ) or re.search(r"\bno related information to show[.!]?\s*$", output, re.I))
-
-
 def _replacement_service_commands(outputs: list[str], conn, key: tuple[int, int, int, int]) -> list[str]:
     names = zte.onu_command_format(conn, key)
     headers = [f"interface {names['onu_if']}"]
@@ -132,6 +128,35 @@ async def _profile_name(s, pid, direction: str) -> Optional[str]:
     return p.name
 
 
+async def _legacy_pppoe_vlan_profile(olt: OLT, vlan: int) -> str:
+    key = (olt.id, vlan)
+    cached = _LEGACY_PPPOE_PROFILE_CACHE.get(key)
+    now = time.monotonic()
+    if cached and now - cached[0] < _LEGACY_PPPOE_PROFILE_CACHE_TTL:
+        return cached[1]
+
+    lock = _LEGACY_PPPOE_PROFILE_LOCKS.setdefault(olt.id, asyncio.Lock())
+    async with lock:
+        cached = _LEGACY_PPPOE_PROFILE_CACHE.get(key)
+        now = time.monotonic()
+        if cached and now - cached[0] < _LEGACY_PPPOE_PROFILE_CACHE_TTL:
+            return cached[1]
+
+        conn = zte.conn_from_row(olt)
+        try:
+            async with zte.links.priority_session(
+                conn, pool="registration", lane=None, wait=30,
+            ) as cli:
+                result = await cli.run("show running-config", overall=900, idle=45)
+        except (TelnetError, zte.BusyError) as exc:
+            raise V.PlanError(f"Could not read the OLT VLAN profiles; no changes were sent: {exc}") from exc
+        if result.error or not result.complete or not result.text.strip():
+            raise V.PlanError("Could not read complete OLT VLAN profiles; no changes were sent.")
+        profile = V.pppoe_vlan_profile_for_vlan(result.text, vlan)
+        _LEGACY_PPPOE_PROFILE_CACHE[key] = (time.monotonic(), profile)
+        return profile
+
+
 async def _build(s: AsyncSession, b: WriteIn):
     p = b.params or {}
     onu = None
@@ -158,6 +183,10 @@ async def _build(s: AsyncSession, b: WriteIn):
             ctx["dl_name"] = await _profile_name(s, p.get("dl_profile_id"), "download")
             t = (await s.scalars(select(OnuType).where(OnuType.name == str(p.get("onu_type", ""))))).first()
             ctx["eth_ports"], ctx["type_unknown"] = (t.eth_ports if t else 1), t is None
+            if p.get("mode") == "routing" and olt.cli_family == "legacy":
+                ctx["pppoe_vlan_profile"] = await _legacy_pppoe_vlan_profile(
+                    olt, V.vlan_id(p.get("vlan"), "User VLAN"),
+                )
             plan = V.plan_register(olt, p, ctx)
         elif b.action in V.ONU_ACTIONS:
             t = (await s.scalars(select(OnuType).where(OnuType.name == onu.onu_type))).first()
@@ -165,6 +194,14 @@ async def _build(s: AsyncSession, b: WriteIn):
             if b.action == "apply_speed":
                 ctx["ul_name"] = await _profile_name(s, p.get("ul_profile_id"), "upload")
                 ctx["dl_name"] = await _profile_name(s, p.get("dl_profile_id"), "download")
+            if olt.cli_family == "legacy":
+                pppoe_vlan = None
+                if b.action == "pppoe_credentials":
+                    pppoe_vlan = onu.vlan
+                elif b.action == "onu_mode" and (p.get("mode") or "routing") == "routing":
+                    pppoe_vlan = V.vlan_id(p.get("wan_vlan"), "WAN VLAN-ID")
+                if pppoe_vlan is not None:
+                    ctx["pppoe_vlan_profile"] = await _legacy_pppoe_vlan_profile(olt, pppoe_vlan)
             plan = V.ONU_ACTIONS[b.action](olt, onu, p, ctx)
         else:
             if b.action == "push_speed":
@@ -208,7 +245,13 @@ async def _live_routing_vlan_plan(olt: OLT, onu: ONU, vlan: int, cli=None) -> V.
             if result.error or not result.complete or not result.text.strip():
                 raise V.PlanError(f"Could not read complete live ONU configuration ({command}); no changes were sent.")
             results.append(result.text)
-        return V.plan_routing_vlan_update(olt, onu, vlan, results[0], results[1])
+        vlan_profile = (
+            await _legacy_pppoe_vlan_profile(olt, vlan)
+            if olt.cli_family == "legacy" else None
+        )
+        return V.plan_routing_vlan_update(
+            olt, onu, vlan, results[0], results[1], vlan_profile=vlan_profile,
+        )
 
     if cli is not None:
         return await read_config(cli)
@@ -355,6 +398,7 @@ async def execute(b: ExecIn, user: str = Depends(require_user), s: AsyncSession 
             res = await _guard(V.run_plan(
                 conn, commands, rollback,
                 pre=pre if b.action in ("register_onu", "apply_speed", "onu_mode", "convert_tcont") else None,
+                priority_pool="registration" if b.action in ("register_onu", "apply_speed") else None,
             ))
     except V.PlanError as exc:
         await _audit(s, user, olt, b, plan, False, commands, str(exc), custom)
@@ -738,7 +782,7 @@ async def _replace_onu_sn(onu_id: int, body: ReplaceSnIn, user: str, s: AsyncSes
         )
     if re.search(r"gpon[-_]onu[-_]\d+/\d+/\d+:\d+", new_lookup.text, re.I):
         raise HTTPException(409, f"Replacement SN {new_sn} is already registered on this OLT.")
-    if new_lookup.error and not _olt_sn_not_found(new_lookup.text):
+    if new_lookup.error and not P.olt_sn_not_found(new_lookup.text):
         raise HTTPException(
             409, f"Could not verify whether replacement SN {new_sn} is registered; "
             f"the OLT responded: {new_lookup.text.strip()[:160] or 'unknown error'}."
@@ -855,7 +899,7 @@ async def _replace_onu_sn(onu_id: int, body: ReplaceSnIn, user: str, s: AsyncSes
         async with zte.links.fresh_session(conn, wait=60, lane="check") as cli:
             async def registered_locations(sn: str) -> list[tuple[int, int, int, int]]:
                 lookup = await cli.run(f"show gpon onu by sn {sn}", overall=30, idle=15)
-                if not lookup.complete or (lookup.error and not _olt_sn_not_found(lookup.text)):
+                if not lookup.complete or (lookup.error and not P.olt_sn_not_found(lookup.text)):
                     raise HTTPException(502, f"Could not verify SN {sn} registration on the OLT.")
                 return [tuple(int(value) for value in match.groups()) for match in
                         re.finditer(r"gpon[-_]onu[-_](\d+)/(\d+)/(\d+):(\d+)", lookup.text, re.I)]

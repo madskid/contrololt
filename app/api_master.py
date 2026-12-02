@@ -24,7 +24,7 @@ from app.config import settings
 from app.db import get_session
 from app.drivers import zte, zte_parsers as P
 from app.drivers.snmp import SnmpError
-from app.models import GraphSample, OLT, ONU, OnuMacAddress, OnuWanIp, Odb, OnuType, SpeedProfile, Zone, utcnow
+from app.models import GraphSample, OLT, ONU, OnuMacAddress, OnuMoveJob, OnuWanIp, Odb, OnuType, SpeedProfile, Zone, utcnow
 from app.security import require_admin, require_user
 from app.services import graphs, sync
 
@@ -578,7 +578,15 @@ def _conds(f: OnuFilter, with_status: bool = True, allowed_olt_ids: set[int] | N
     return c
 
 
-def _order(sort: str):
+def _order(sort: str, sort_by: str | None = None, sort_dir: str = "asc"):
+    if sort_by in ("zone", "splitter"):
+        column = Zone.name if sort_by == "zone" else Odb.name
+        expr = func.lower(column)
+        primary = expr.desc().nulls_last() if sort_dir == "desc" else expr.asc().nulls_last()
+        return [primary, OLT.name, ONU.slot, ONU.pon, ONU.onu_number, ONU.id]
+    if sort_by == "onu":
+        columns = [func.lower(OLT.name), ONU.slot, ONU.pon, ONU.onu_number, ONU.id]
+        return [column.desc() if sort_dir == "desc" else column.asc() for column in columns]
     return {"changed": [ONU.status_changed_at.desc().nulls_last()], "rx": [ONU.rx_power.asc().nulls_last()],
             "name": [ONU.name, ONU.id], "status": [ONU.status, OLT.name, ONU.slot, ONU.pon, ONU.onu_number]
             }.get(sort, [OLT.name, ONU.slot, ONU.pon, ONU.onu_number])
@@ -607,12 +615,13 @@ def _row(o: ONU, olt: OLT, zone, odb, dl, ul) -> dict:
 
 @router.get("/onus")
 async def list_onus(request: Request, f: OnuFilter = Depends(), page: int = Query(1, ge=1), per_page: int = Query(50, ge=1, le=200),
-                    s: AsyncSession = Depends(get_session)):
+                    sort_by: Optional[Literal["zone", "splitter", "onu"]] = None,
+                    sort_dir: Literal["asc", "desc"] = "asc", s: AsyncSession = Depends(get_session)):
     allowed_olt_ids = getattr(request.state, "allowed_olt_ids", None)
     conds = _conds(f, allowed_olt_ids=allowed_olt_ids)
     total = (await s.execute(select(func.count(ONU.id)).select_from(ONU).join(OLT, OLT.id == ONU.olt_id)
                              .where(*conds))).scalar_one()
-    rows = (await s.execute(_base_select().where(*conds).order_by(*_order(f.sort))
+    rows = (await s.execute(_base_select().where(*conds).order_by(*_order(f.sort, sort_by, sort_dir))
                             .offset((page - 1) * per_page).limit(per_page))).all()
     by = (await s.execute(select(ONU.status, func.count()).select_from(ONU).join(OLT, OLT.id == ONU.olt_id)
                           .where(*_conds(f, with_status=False, allowed_olt_ids=allowed_olt_ids)).group_by(ONU.status))).all()
@@ -624,10 +633,12 @@ async def list_onus(request: Request, f: OnuFilter = Depends(), page: int = Quer
 
 
 @router.get("/onus-export")
-async def export_onus(request: Request, f: OnuFilter = Depends(), s: AsyncSession = Depends(get_session)):
+async def export_onus(request: Request, f: OnuFilter = Depends(),
+                      sort_by: Optional[Literal["zone", "splitter", "onu"]] = None,
+                      sort_dir: Literal["asc", "desc"] = "asc", s: AsyncSession = Depends(get_session)):
     allowed_olt_ids = getattr(request.state, "allowed_olt_ids", None)
     rows = (await s.execute(_base_select().where(*_conds(f, allowed_olt_ids=allowed_olt_ids))
-                            .order_by(*_order(f.sort)).limit(100_000))).all()
+                            .order_by(*_order(f.sort, sort_by, sort_dir)).limit(100_000))).all()
     out = []
     for r in rows:
         d = _row(*r)
@@ -906,10 +917,18 @@ async def unconfigured(olt_id: Optional[int] = None, s: AsyncSession = Depends(g
     olts = (await s.scalars(q)).all()
     if olt_id and not olts:
         raise HTTPException(404, "OLT not found")
+    pending_moves = {
+        (row.target_olt_id, row.target_slot, row.target_pon, row.sn.strip().upper())
+        for row in (await s.scalars(select(OnuMoveJob).where(
+            OnuMoveJob.status.in_(("scheduled", "running"))
+        ))).all()
+    }
 
     async def one(o: OLT):
         try:
-            return o, await zte.scan_uncfg(zte.conn_from_row(o)), None
+            async with zte.links.interactive(o.id):
+                result = await zte.scan_uncfg(zte.conn_from_row(o))
+            return o, result, None
         except Exception as exc:  # One OLT failure must not prevent processing the others.
             return o, None, str(exc) or exc.__class__.__name__
 
@@ -924,10 +943,16 @@ async def unconfigured(olt_id: Optional[int] = None, s: AsyncSession = Depends(g
             raw[o.name] = res["raw"]
         if not res["ok"] and not no_uncfg_result:
             errors.append({"olt": o.name, "error": "OLT rejected the scan command: " + res["raw"][:80]})
-        items += [{"olt_id": o.id, "olt_name": o.name, "write_enabled": bool(o.write_enabled),
-                   "location": f"{r['shelf']}/{r['slot']}/{r['pon']}" + (f":{r['index']}" if r["index"] else ""),
-                   "slot": r["slot"], "pon": r["pon"], "sn": r["sn"], "state": r["state"],
-                   "model": r.get("model", "")} for r in res["rows"]]
+        for r in res["rows"]:
+            key = (o.id, r["slot"], r["pon"], str(r["sn"]).strip().upper())
+            if key in pending_moves:
+                continue
+            items.append({
+                "olt_id": o.id, "olt_name": o.name, "write_enabled": bool(o.write_enabled),
+                "location": f"{r['shelf']}/{r['slot']}/{r['pon']}" + (f":{r['index']}" if r["index"] else ""),
+                "slot": r["slot"], "pon": r["pon"], "sn": r["sn"], "state": r["state"],
+                "model": r.get("model", ""),
+            })
     return {"items": items, "errors": errors, "raw": raw, "scanned": len(olts)}
 
 

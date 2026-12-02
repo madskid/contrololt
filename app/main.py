@@ -35,7 +35,7 @@ async def lifespan(app: FastAPI):
     await zte.links.close_all()
 
 
-app = FastAPI(title="contrololt", version="1.5", lifespan=lifespan)
+app = FastAPI(title="ControlOLT", version="1.0.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(BASE / "static")), name="static")
 app.include_router(api.router)
 app.include_router(api_master.router)
@@ -63,6 +63,7 @@ READ_ONLY_API = (
     re.compile(r"/api/(?:summary|olts|filters|onus|onus-export|onu-types)$"),
     re.compile(r"/api/olts/\d+$"),
     re.compile(r"/api/onus/\d+(?:/(?:status|mac|running-config|sw-info|traffic|eth))?$"),
+    re.compile(r"/api/onus/\d+/signal-history$"),
     re.compile(r"/api/mikrotik/onus/\d+/wan-ips$"),
     re.compile(r"/api/olts/\d+/diag$"),
     re.compile(r"/api/mikrotik/routers$"),
@@ -72,7 +73,7 @@ READ_ONLY_API = (
 )
 OLT_LIMITED_API = (
     re.compile(r"/api/(?:summary|olts|filters|onus|onus-export)$"),
-    re.compile(r"/api/onus/\d+(?:/status)?$"),
+    re.compile(r"/api/onus/\d+(?:/(?:status|signal-history))?$"),
 )
 
 
@@ -109,7 +110,7 @@ async def authorize_role(request: Request, call_next):
                     return JSONResponse({"detail": "This account can only view assigned OLTs and reboot their ONUs."},
                                         status_code=403)
                 return HTMLResponse("This account can only view assigned OLTs and reboot their ONUs.", status_code=403)
-            onu_match = re.fullmatch(r"/(?:api/)?onus/(\d+)(?:/status)?", path)
+            onu_match = re.fullmatch(r"/(?:api/)?onus/(\d+)(?:/(?:status|signal-history))?", path)
             reboot_match = re.fullmatch(r"/api/onus/(\d+)/reboot", path)
             match = onu_match or reboot_match
             if match:

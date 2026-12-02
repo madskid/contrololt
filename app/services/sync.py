@@ -929,7 +929,11 @@ async def poll_once(olt_id: int, tick: int, status_note: str = "") -> None:
             if r.status != status or r.phase_state != phase:
                 upd.update(status=status, phase_state=phase, status_changed_at=now)
                 dirty = True
-            if key in rx:
+            if status in ("los", "power_fail"):
+                if r.rx_power is not None or r.olt_rx_power is not None:
+                    upd.update(rx_power=None, olt_rx_power=None)
+                    dirty = True
+            elif key in rx:
                 onu_rx, olt_rx = rx[key]
                 if _moved(r.rx_power, onu_rx):
                     upd["rx_power"], dirty = onu_rx, True

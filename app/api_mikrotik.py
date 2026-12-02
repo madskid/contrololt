@@ -12,6 +12,7 @@ import asyncio
 import ipaddress
 import logging
 import re
+import time
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
@@ -21,16 +22,21 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
+from app.drivers import zte
 from app.drivers.mikrotik import MikroClient, MikroError
 from app.models import (MikroPppoeLastCaller, MikroProfile, MikroRouter, OLT, ONU,
                         OnuMacAddress, OnuWanIp, utcnow)
 from app.security import dec, enc, require_admin, require_user
+from app.services import sync
 
 log = logging.getLogger("smartolt.api_mikrotik")
 
 router = APIRouter(prefix="/api/mikrotik", dependencies=[Depends(require_user)])
 _ROUTER_NAME_NOISE = {"access", "cdata", "core", "epon", "gpon", "hioso", "mikrotik",
                       "olt", "onu", "pppoe", "router", "rtr", "zte"}
+_ONU_MAC_EMPTY_RETRY: dict[int, float] = {}
+_ONU_MAC_SCAN_LOCKS: dict[int, asyncio.Lock] = {}
+_ONU_MAC_EMPTY_RETRY_SECONDS = 300
 
 
 # ─── helpers ──────────────────────────────────────────────────────────────────
@@ -48,6 +54,41 @@ def _router_dict(r: MikroRouter) -> dict:
 
 def _client(r: MikroRouter) -> MikroClient:
     return MikroClient(r.ip, r.api_user, dec(r.api_pass_enc), r.api_port, r.use_ssl)
+
+
+async def _read_missing_onu_macs(session: AsyncSession, onu: ONU, olt: OLT) -> tuple[list[str], str | None]:
+    lock = _ONU_MAC_SCAN_LOCKS.setdefault(onu.id, asyncio.Lock())
+    async with lock:
+        cached = (await session.scalars(
+            select(OnuMacAddress).where(OnuMacAddress.onu_id == onu.id)
+        )).all()
+        if cached:
+            return [row.mac for row in cached], None
+
+        last_empty_scan = _ONU_MAC_EMPTY_RETRY.get(onu.id)
+        if last_empty_scan and time.monotonic() - last_empty_scan < _ONU_MAC_EMPTY_RETRY_SECONDS:
+            return [], "The OLT MAC table was checked recently and had no learned MAC addresses yet."
+
+        try:
+            conn = zte.conn_from_row(olt)
+            async with zte.links.interactive(olt.id):
+                result = await zte.read_onu_mac(
+                    conn, (onu.shelf, onu.slot, onu.pon, onu.onu_number),
+                )
+        except (zte.BusyError, zte.TelnetError, asyncio.TimeoutError, OSError) as exc:
+            return [], f"Could not read the ONU MAC table from the OLT: {exc}"
+
+        if not result["ok"]:
+            return [], "The OLT did not return a valid ONU MAC table."
+        rows = result["rows"]
+        if not rows:
+            _ONU_MAC_EMPTY_RETRY[onu.id] = time.monotonic()
+            return [], "The OLT MAC table has no learned MAC addresses for this ONU yet."
+
+        _ONU_MAC_EMPTY_RETRY.pop(onu.id, None)
+        await sync.store_onu_macs(session, onu.id, rows)
+        await session.commit()
+        return [row["mac"] for row in rows], None
 
 
 def _router_location_tokens(name: str) -> set[str]:
@@ -548,15 +589,21 @@ async def onu_wan_ips(onu_id: int, mac: list[str] = Query(default=[], max_length
         )).all() if refresh else []
         mac = [row.mac for row in cached_macs]
         if not mac:
-            cached_matches = (await s.scalars(
-                select(OnuWanIp).where(OnuWanIp.onu_id == onu_id)
-            )).all()
-            cached = _cached_wan_ip_result(cached_matches)
-            if cached_matches:
-                cached["message"] = "Could not refresh without cached ONU MACs; showing the last known PPPoE match."
-            else:
-                cached["message"] = "No cached ONU MAC addresses are available to check active PPPoE sessions."
-            return cached
+            mac_error = None
+            if refresh and olt and olt.vendor == "zte":
+                mac, mac_error = await _read_missing_onu_macs(s, onu, olt)
+            if not mac:
+                cached_matches = (await s.scalars(
+                    select(OnuWanIp).where(OnuWanIp.onu_id == onu_id)
+                )).all()
+                cached = _cached_wan_ip_result(cached_matches)
+                if mac_error:
+                    cached["message"] = mac_error
+                elif cached_matches:
+                    cached["message"] = "Could not refresh without cached ONU MACs; showing the last known PPPoE match."
+                else:
+                    cached["message"] = "No cached ONU MAC addresses are available to check active PPPoE sessions."
+                return cached
 
     macs = {
         re.sub(r"[^0-9A-Fa-f]", "", value).upper()

@@ -16,6 +16,14 @@ _KNOWN_PHASES = {"working", "online", "los", "dyinggasp", "dying-gasp", "dying_g
 _CHANNEL_COL = re.compile(r"^\d+\(\w+\)$")          # 1(GPON), 2(XGSPON), ...
 
 
+def olt_sn_not_found(output: str) -> bool:
+    return bool(re.search(
+        r"\b(?:not found|does not exist|doesn't exist|not exist|no such (?:onu|serial|sn)|"
+        r"no (?:matching|related) (?:onu|serial|sn)|cannot find (?:onu|serial|sn))\b",
+        output, re.I,
+    ) or re.search(r"\bno related information to show[.!]?\s*$", output, re.I))
+
+
 def phase_to_status(phase: str) -> str:
     p = (phase or "").strip().lower()
     if p in ("working", "online"):

@@ -86,11 +86,10 @@ PROFILES = {
     "legacy": Profile(
         olt_if="gpon-olt_{shelf}/{slot}/{pon}",
         onu_if="gpon-onu_{shelf}/{slot}/{pon}:{onu}",
-        reg_dl_limit="gemport 1 traffic-limit upstream {ul} downstream {dl}",
         reg_service_port_description="service-port 1 description {name}",
         reg_routing_service="service {svc} gemport 1 vlan {vlan}",
-        reg_pppoe_wan="wan-ip 1 mode pppoe username {user} password {pw} vlan-profile VLAN-{vlan}",
-        reg_pppoe_service="host 1",
+        reg_pppoe_wan="wan-ip 1 mode pppoe username {user} password {pw} vlan-profile {vlan_profile} host 1",
+        reg_pppoe_service="",
     ),
     # C600 / C620 / C650: gpon_olt-1/2/3  gpon_onu-1/2/3:4
     # Syntax follows the "ZXA10 C600/C650/C680 Initial configuration" (R1.0) guide: service-port is under the vport interface,
@@ -189,6 +188,8 @@ def conn_from_row(olt) -> OltConn:
 
 
 Key = tuple  # (shelf, slot, pon, onu)
+PriorityPool = Literal["status", "running_config", "unconfigured", "registration"]
+PriorityLane = Literal["config", "running_config", "unconfigured"]
 
 
 def olt_if(conn: OltConn, shelf: int, slot: int, pon: int) -> str:
@@ -226,22 +227,29 @@ class _Link:
 
 
 class LinkRegistry:
-    """Persistent Telnet sessions per OLT and workload lane, with a global concurrency limit."""
+    """Persistent workload sessions plus fresh, independently limited priority pools."""
 
     def __init__(self) -> None:
         self._links: dict[tuple[int, str], _Link] = {}
         self._sem: asyncio.Semaphore | None = None
+        self._priority_sems: dict[PriorityPool, asyncio.Semaphore] = {}
         self._interactive: dict[int, int] = {}
 
     def reset(self) -> None:
         self._links.clear()
         self._sem = None
+        self._priority_sems.clear()
         self._interactive.clear()
 
     def _semaphore(self) -> asyncio.Semaphore:
         if self._sem is None:
             self._sem = asyncio.Semaphore(settings.max_olt_concurrency)
         return self._sem
+
+    def _priority_semaphore(self, pool: PriorityPool) -> asyncio.Semaphore:
+        if pool not in self._priority_sems:
+            self._priority_sems[pool] = asyncio.Semaphore(2)
+        return self._priority_sems[pool]
 
     @asynccontextmanager
     async def interactive(self, olt_id: int):
@@ -260,7 +268,7 @@ class LinkRegistry:
 
     @asynccontextmanager
     async def session(self, conn: OltConn, wait: float = 60,
-                      lane: Literal["config", "poll", "check", "sync", "status", "unconfigured"] = "config"):
+                      lane: Literal["config", "poll", "check", "sync", "unconfigured"] = "config"):
         link = self._links.setdefault((conn.id, lane), _Link())
         try:
             await asyncio.wait_for(link.lock.acquire(), wait)
@@ -310,6 +318,42 @@ class LinkRegistry:
         finally:
             link.last_used = time.monotonic()
             link.lock.release()
+
+    @asynccontextmanager
+    async def priority_session(self, conn: OltConn, pool: PriorityPool,
+                               lane: PriorityLane | None, wait: float = 30):
+        """A fresh Telnet session using a workload-specific priority pool."""
+        link = self._links.setdefault((conn.id, lane), _Link()) if lane else None
+        semaphore = self._priority_semaphore(pool)
+        try:
+            if link:
+                await asyncio.wait_for(link.lock.acquire(), wait)
+        except asyncio.TimeoutError:
+            raise BusyError(f"The OLT {pool.replace('_', ' ')} session is busy; try again shortly")
+        try:
+            try:
+                await asyncio.wait_for(semaphore.acquire(), wait)
+            except asyncio.TimeoutError:
+                raise BusyError(f"The OLT {pool.replace('_', ' ')} pool is busy; try again shortly")
+            try:
+                tel = TelnetSession(conn.ip, conn.telnet_port, settings.telnet_timeout)
+                try:
+                    await tel.login(conn.telnet_user, conn.telnet_pass, conn.enable_pass)
+                    yield tel
+                finally:
+                    await tel.close()
+            finally:
+                semaphore.release()
+        finally:
+            if link:
+                link.last_used = time.monotonic()
+                link.lock.release()
+
+    @asynccontextmanager
+    async def operator_session(self, conn: OltConn, wait: float = 15):
+        """A fresh, priority Telnet session for interactive Get status requests."""
+        async with self.priority_session(conn, pool="status", lane=None, wait=wait) as tel:
+            yield tel
 
     async def close_all(self) -> None:
         for olt_id in {key[0] for key in self._links}:
@@ -658,6 +702,15 @@ async def live_poll_cli_port(conn: OltConn, ports: list[tuple], onus: list[Key]
                     name: values[name] for name in ("olt_rx", "onu_rx")
                     if values[name] is not None
                 })
+                if not readings and not links.interactive_pending(conn.id):
+                    await asyncio.sleep(0.2)
+                    result = await cli.run(command, overall=15, idle=8)
+                    if result.complete and not result.error:
+                        values = P.parse_power_attenuation(result.text)
+                        readings.update({
+                            name: values[name] for name in ("olt_rx", "onu_rx")
+                            if values[name] is not None
+                        })
             if not readings:
                 log.info("Live optical read incomplete for %s on %s: %s",
                          key, conn.name, result.text[:200])
@@ -667,7 +720,7 @@ async def live_poll_cli_port(conn: OltConn, ports: list[tuple], onus: list[Key]
 
 
 async def poll_cli_optics(conn: OltConn, onus: list[Key]) -> dict[Key, dict[str, float]]:
-    """Read ONU Tx and OLT Tx optical levels for graph averaging."""
+    """Read ONU/OLT optical levels for signal history and PON graph averaging."""
     prof, out = conn.profile, {}
     async with links.session(conn, wait=60, lane="poll") as cli:
         for key in onus:
@@ -677,7 +730,11 @@ async def poll_cli_optics(conn: OltConn, onus: list[Key]) -> dict[Key, dict[str,
                 log.info("Optical graph read skipped for ONU %s on %s", key, conn.name)
                 continue
             optical = P.parse_power_attenuation(result.text)
-            levels = {name: optical[name] for name in ("olt_tx", "onu_tx") if optical[name] is not None}
+            levels = {
+                name: optical[name]
+                for name in ("olt_rx", "onu_rx", "olt_tx", "onu_tx")
+                if optical[name] is not None
+            }
             if levels:
                 out[key] = levels
     return out
@@ -685,7 +742,7 @@ async def poll_cli_optics(conn: OltConn, onus: list[Key]) -> dict[Key, dict[str,
 
 async def onu_status(conn: OltConn, key: Key, include_mac: bool = True) -> dict:
     prof, fmt = conn.profile, onu_command_format(conn, key)
-    async with links.session(conn, wait=25, lane="status") as cli:
+    async with links.operator_session(conn, wait=15) as cli:
         a = await cli.run(prof.atten_cmd.format(**fmt), overall=12, idle=6)
         if not a.complete:
             raise TelnetError("Timed out while reading ONU optical levels")
@@ -742,7 +799,9 @@ async def onu_text(conn: OltConn, key: Key, kind: str) -> dict:
     prof = conn.profile
     cmds = prof.cfg_cmds if kind == "config" else prof.sw_cmds
     done, outs, last = [], [], None
-    async with links.session(conn, wait=30, lane="check") as cli:
+    session = (links.priority_session(conn, pool="running_config", lane="running_config", wait=30)
+               if kind == "config" else links.session(conn, wait=30, lane="check"))
+    async with session as cli:
         for tpl in cmds:
             cmd = tpl.format(onu_if=onu_if(conn, key), vport_if=vport_if(prof, *key))
             r = await cli.run(cmd, overall=30, idle=15)
@@ -840,7 +899,7 @@ async def read_cards(conn: OltConn) -> dict:
 
 
 async def scan_uncfg(conn: OltConn) -> dict:
-    async with links.session(conn, wait=30, lane="unconfigured") as cli:
+    async with links.priority_session(conn, pool="unconfigured", lane="unconfigured", wait=30) as cli:
         prof = conn.profile
         r = await cli.run(prof.uncfg_cmd, overall=30, idle=10)
         if not r.complete:

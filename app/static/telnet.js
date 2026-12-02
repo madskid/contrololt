@@ -49,7 +49,7 @@ terminal.addEventListener("keydown", event => {
   }
   const keys = {
     Enter: "\r\n",
-    Backspace: "\x7f",
+    Backspace: "\x08",
     Tab: "\t",
     Escape: "\x1b",
     ArrowUp: "\x1b[A",

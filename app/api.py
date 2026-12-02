@@ -2,7 +2,8 @@
 import asyncio
 import logging
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import Literal, Optional
 from urllib.parse import urlparse
 
@@ -18,7 +19,7 @@ from app.db import SessionLocal, get_session
 from app.drivers import cdata, hioso, zte
 from app.drivers.snmp import SnmpError
 from app.drivers.telnet import BusyError, TelnetError, TelnetSession
-from app.models import MikroRouter, OLT, ONU, User, utcnow
+from app.models import GraphSample, MikroRouter, OLT, ONU, User, utcnow
 from app.security import dec, enc, require_user, user_olt_ids
 from app.services import sync
 
@@ -27,6 +28,105 @@ ws_router = APIRouter()
 log = logging.getLogger("smartolt.api")
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-]{0,62}$")
 EMPTY_COUNTS = {**{k: 0 for k in sync.STATUSES}, "total": 0}
+_DIAGNOSTIC_PENDING: dict[int, set[int]] = {}
+_DIAGNOSTIC_SCHEDULED: dict[int, set[int]] = {}
+_DIAGNOSTIC_TASKS: dict[int, asyncio.Task] = {}
+_DIAGNOSTIC_SLOTS = asyncio.Semaphore(4)
+
+
+def _queue_diagnostic_optics(olt_id: int, onu_ids: list[int]) -> None:
+    scheduled = _DIAGNOSTIC_SCHEDULED.setdefault(olt_id, set())
+    new_ids = set(onu_ids) - scheduled
+    if not new_ids:
+        return
+    scheduled.update(new_ids)
+    _DIAGNOSTIC_PENDING.setdefault(olt_id, set()).update(new_ids)
+    task = _DIAGNOSTIC_TASKS.get(olt_id)
+    if task is None or task.done():
+        _DIAGNOSTIC_TASKS[olt_id] = asyncio.create_task(
+            _drain_diagnostic_optics(olt_id), name=f"diagnostic-optics-{olt_id}",
+        )
+
+
+async def _drain_diagnostic_optics(olt_id: int) -> None:
+    while True:
+        onu_ids = _DIAGNOSTIC_PENDING.pop(olt_id, set())
+        if not onu_ids:
+            _DIAGNOSTIC_SCHEDULED.pop(olt_id, None)
+            _DIAGNOSTIC_TASKS.pop(olt_id, None)
+            return
+        try:
+            async with _DIAGNOSTIC_SLOTS:
+                for attempt in range(3):
+                    try:
+                        await _refresh_diagnostic_optics(olt_id, sorted(onu_ids))
+                        break
+                    except BusyError as exc:
+                        if attempt < 2:
+                            await asyncio.sleep(5)
+                            continue
+                        log.warning("Queued diagnostic refresh for OLT %s stayed busy: %s", olt_id, exc)
+                    except (TelnetError, asyncio.TimeoutError, OSError, ValueError) as exc:
+                        log.warning("Queued diagnostic refresh for OLT %s failed: %s", olt_id, exc)
+                        break
+                    except Exception:
+                        log.exception("Unexpected queued diagnostic refresh failure for OLT %s", olt_id)
+                        break
+        finally:
+            _DIAGNOSTIC_SCHEDULED.get(olt_id, set()).difference_update(onu_ids)
+
+
+async def _refresh_diagnostic_optics(olt_id: int, onu_ids: list[int]) -> None:
+    async with SessionLocal() as s:
+        olt = await s.get(OLT, olt_id)
+        if not olt or olt.vendor != "zte":
+            return
+        onus = (await s.scalars(select(ONU).where(
+            ONU.olt_id == olt_id, ONU.id.in_(onu_ids), ONU.hidden_duplicate.is_(False),
+        ))).all()
+        if not onus:
+            return
+        conn = zte.conn_from_row(olt)
+        ports = sorted({(onu.shelf, onu.slot, onu.pon) for onu in onus})
+        keys = [(onu.shelf, onu.slot, onu.pon, onu.onu_number) for onu in onus]
+        states, optics = await zte.live_poll_cli_port(conn, ports, keys)
+        now, changes, counts_changed = utcnow(), [], False
+        for onu in onus:
+            key = (onu.shelf, onu.slot, onu.pon, onu.onu_number)
+            dirty = False
+            state = states.get(key)
+            if state:
+                status, phase = state
+                status = sync.effective_status(status, (
+                    optics.get(key, {}).get("onu_rx"), optics.get(key, {}).get("olt_rx"),
+                ))
+                if onu.status != status or onu.phase_state != phase:
+                    onu.status, onu.phase_state, onu.status_changed_at = status, phase, now
+                    dirty = counts_changed = True
+            if onu.status in ("los", "power_fail"):
+                if onu.rx_power is not None or onu.olt_rx_power is not None:
+                    onu.rx_power = onu.olt_rx_power = None
+                    dirty = True
+            elif key in optics:
+                reading = optics[key]
+                if reading.get("onu_rx") is not None and onu.rx_power != reading["onu_rx"]:
+                    onu.rx_power, dirty = reading["onu_rx"], True
+                if reading.get("olt_rx") is not None and onu.olt_rx_power != reading["olt_rx"]:
+                    onu.olt_rx_power, dirty = reading["olt_rx"], True
+            if dirty:
+                onu.updated_at = now
+                changes.append({
+                    "id": onu.id, "status": onu.status, "phase_state": onu.phase_state,
+                    "rx_power": onu.rx_power, "olt_rx_power": onu.olt_rx_power,
+                })
+        if changes:
+            await s.commit()
+            await bus.publish({"type": "onus", "olt_id": olt_id, "changes": changes})
+            if counts_changed:
+                await bus.publish({
+                    "type": "counts", "olt_id": olt_id,
+                    "counts": (await sync.counts_for(s, olt_id)).get(olt_id),
+                })
 
 
 async def _visible_counts(s: AsyncSession, allowed_olt_ids: set[int] | None) -> dict[int, dict]:
@@ -515,6 +615,11 @@ async def onu_status(onu_id: int, summary: bool = Query(False), s: AsyncSession 
     status_valid = res.get("status_valid", res["status"] != "unknown" and not res.get("error"))
     if status_valid:
         res["status"] = sync.effective_status(res["status"], (optical.get("onu_rx"), optical.get("olt_rx")))
+    optical_status = res["status"] if status_valid else onu.status
+    clear_optics = optical_status in ("los", "power_fail")
+    if clear_optics:
+        optical = {name: None for name in optical}
+        res["optical"] = optical
     for k, v in res["fields"].items():          # Distance from detail-info (e.g. "ONU Distance: 3540m").
         if "distance" in k.lower() and (m := re.search(r"\d+", v)) and onu.distance_m != int(m.group()):
             onu.distance_m, changed = int(m.group()), True
@@ -534,7 +639,8 @@ async def onu_status(onu_id: int, summary: bool = Query(False), s: AsyncSession 
             changed = True
     optical_changed = False
     for col, val in (("rx_power", optical.get("onu_rx")), ("olt_rx_power", optical.get("olt_rx"))):
-        if val is not None and getattr(onu, col) != val:
+        if (val is None and clear_optics and getattr(onu, col) is not None) or (
+                val is not None and getattr(onu, col) != val):
             setattr(onu, col, val)
             changed = optical_changed = True
     if changed:
@@ -585,6 +691,16 @@ async def live_refresh_onus(request: Request, olt_id: int = Query(...),
     onus = (await s.scalars(select(ONU).where(*conditions))).all()
     if not onus:
         return {"updated": 0, "changes": []}
+    if diagnostics and olt.vendor == "zte":
+        _queue_diagnostic_optics(olt_id, [onu.id for onu in onus])
+        return {
+            "updated": 0,
+            "queued": True,
+            "changes": [{
+                "id": onu.id, "status": onu.status, "phase_state": onu.phase_state,
+                "rx_power": onu.rx_power, "olt_rx_power": onu.olt_rx_power,
+            } for onu in onus],
+        }
 
     states: dict[tuple[int, ...], tuple[str, str]] = {}
     rx: dict[tuple[int, ...], tuple[float | None, float | None]] = {}
@@ -704,7 +820,11 @@ async def live_refresh_onus(request: Request, olt_id: int = Query(...),
                 dirty = True
                 counts_changed = True
 
-        if key in rx:
+        if onu.status in ("los", "power_fail"):
+            if onu.rx_power is not None or onu.olt_rx_power is not None:
+                onu.rx_power = onu.olt_rx_power = None
+                dirty = True
+        elif key in rx:
             onu_rx, olt_rx = rx[key]
             if onu_rx is not None and onu.rx_power != onu_rx:
                 onu.rx_power = onu_rx
@@ -742,8 +862,9 @@ async def onu_mac(onu_id: int, s: AsyncSession = Depends(get_session)):
 
 @router.get("/onus/{onu_id}/running-config")
 async def onu_running_config(onu_id: int, s: AsyncSession = Depends(get_session)):
-    _, _, conn, key = await _onu_ctx(s, onu_id)
-    return await _guard(zte.onu_text(conn, key, "config"))
+    _, olt, conn, key = await _onu_ctx(s, onu_id)
+    async with zte.links.interactive(olt.id):
+        return await _guard(zte.onu_text(conn, key, "config"))
 
 
 @router.get("/onus/{onu_id}/sw-info")
@@ -756,6 +877,40 @@ async def onu_sw_info(onu_id: int, s: AsyncSession = Depends(get_session)):
 async def onu_traffic(onu_id: int, s: AsyncSession = Depends(get_session)):
     _, _, conn, key = await _onu_ctx(s, onu_id)
     return await _guard(zte.onu_traffic(conn, key))
+
+
+@router.get("/onus/{onu_id}/signal-history")
+async def onu_signal_history(
+    onu_id: int,
+    request: Request,
+    hours: int = Query(24),
+    s: AsyncSession = Depends(get_session),
+):
+    if hours not in (24, 168):
+        raise HTTPException(422, "hours must be 24 or 168")
+    onu = await s.get(ONU, onu_id)
+    if not onu or onu.hidden_duplicate:
+        raise HTTPException(404, "ONU not found")
+    allowed_olt_ids = getattr(request.state, "allowed_olt_ids", None)
+    if allowed_olt_ids is not None and onu.olt_id not in allowed_olt_ids:
+        raise HTTPException(404, "ONU not found")
+
+    cutoff = utcnow() - timedelta(hours=hours)
+    rows = (await s.execute(
+        select(GraphSample.metric, GraphSample.ts, GraphSample.value)
+        .where(
+            GraphSample.olt_id == onu.olt_id,
+            GraphSample.key == str(onu.id),
+            GraphSample.metric.in_(("onu_rx", "olt_rx")),
+            GraphSample.ts >= cutoff,
+        )
+        .order_by(GraphSample.ts)
+    )).all()
+    samples = {}
+    for metric, ts, value in rows:
+        sample = samples.setdefault(ts, {"time": sync.iso(ts), "onu_rx": None, "olt_rx": None})
+        sample[metric] = round(value, 2)
+    return {"hours": hours, "samples": list(samples.values())}
 
 
 # ───────────────────────── WebSocket realtime ─────────────────────────

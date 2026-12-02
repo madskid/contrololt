@@ -45,12 +45,16 @@ async function executeAction({action, olt_id, onu_id, params = {}, title, button
   try {
     result = await api("/api/exec", {method: "POST", body: {action, olt_id, onu_id, params, confirm: true}});
   } catch (e) {
-    toast(`${title}: failed — ${e.message}`, true);
+    toast(`${title}: failed — ${e.message || "Request failed without a server message; check the audit log."}`, true);
     if (button) button.disabled = false;
     return false;
   }
   if (!result.ok) {
-    toast(`${title}: failed — ${result.message}`, true);
+    const failed = result.log?.find(entry => entry.error);
+    const detail = result.message || (failed
+      ? `${failed.cmd}${failed.output ? `: ${failed.output}` : ""}`
+      : "The OLT did not return a failure reason; check the audit log.");
+    toast(`${title}: failed — ${detail}`, true);
     if (button) button.disabled = false;
     return false;
   }

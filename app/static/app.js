@@ -12,7 +12,7 @@ async function api(path, opts = {}) {
   let data = null; try { data = await r.json(); } catch {}
   if (!r.ok) {
     const d = data && data.detail;
-    throw new Error(typeof d === "string" ? d : Array.isArray(d) ? d.map(e => (e.loc || []).slice(1).join(".") + ": " + e.msg).join("; ") : r.statusText);
+    throw new Error(typeof d === "string" ? d : Array.isArray(d) ? d.map(e => (e.loc || []).slice(1).join(".") + ": " + e.msg).join("; ") : r.statusText || `HTTP ${r.status}`);
   }
   return data;
 }

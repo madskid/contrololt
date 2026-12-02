@@ -192,7 +192,7 @@ class GraphSample(Base):
     __table_args__ = (Index("ix_graph_lookup", "olt_id", "metric", "key", "ts"),)
     id: Mapped[int] = mapped_column(primary_key=True)
     olt_id: Mapped[int] = mapped_column(ForeignKey("olts.id", ondelete="CASCADE"))
-    metric: Mapped[str] = mapped_column(String(20))      # if_* | pon_* | onu_status | up_*
+    metric: Mapped[str] = mapped_column(String(20))      # if_* | pon_* | onu_*_rx | onu_status | up_*
     key: Mapped[str] = mapped_column(String(80))
     ts: Mapped[datetime] = mapped_column(DateTime)
     value: Mapped[float] = mapped_column(Float)

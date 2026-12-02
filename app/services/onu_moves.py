@@ -15,6 +15,18 @@ from app.services import provision as V
 
 log = logging.getLogger("smartolt.onu_moves")
 _SERVICE_RE = re.compile(r"^service\s+(\S+)\s+gemport\s+\d+", re.I)
+_ONU_LOCATION_RE = re.compile(r"gpon[-_]onu[-_]\d+/\d+/\d+:\d+", re.I)
+
+
+def _verify_sn_available(result, sn: str) -> None:
+    if not result.complete:
+        detail = result.text.strip().replace("\n", " ")[:200] or "empty response"
+        raise V.PlanError(f"Could not verify the destination OLT for duplicate ONU serials; incomplete response: {detail}.")
+    if _ONU_LOCATION_RE.search(result.text):
+        raise V.PlanError(f"ONU {sn} is already registered on the destination OLT.")
+    if result.error and not P.olt_sn_not_found(result.text):
+        detail = result.text.strip().replace("\n", " ")[:200] or "empty response"
+        raise V.PlanError(f"Could not verify the destination OLT for duplicate ONU serials; OLT response: {detail}.")
 
 
 async def read_move_config(onu: ONU, olt: OLT) -> dict:
@@ -57,7 +69,13 @@ async def read_move_config(onu: ONU, olt: OLT) -> dict:
     onu_type = item["onu_type"] or onu.onu_type
     ul = item["up_profile"] or (profiles.get(onu.ul_profile_id).name if onu.ul_profile_id in profiles else "")
     dl = item["dl_profile"] or (profiles.get(onu.dl_profile_id).name if onu.dl_profile_id in profiles else "")
+    has_dl_limit = bool(re.search(r"^\s*gemport\s+\d+\s+traffic-limit\b", raw, re.I | re.M))
     vlan = item["vlan"] or onu.vlan
+    if has_dl_limit and not dl:
+        raise V.PlanError(
+            "Cannot safely copy the ONU configuration; a downstream traffic-limit command is present, "
+            "but its download profile could not be identified."
+        )
     missing = []
     if not onu_type:
         missing.append("ONU type")
@@ -65,8 +83,6 @@ async def read_move_config(onu: ONU, olt: OLT) -> dict:
         missing.append("VLAN")
     if not ul:
         missing.append("upload speed profile")
-    if not dl:
-        missing.append("download speed profile")
     if missing:
         raise V.PlanError(
             f"Cannot safely copy the ONU configuration; missing {', '.join(missing)} "
@@ -157,7 +173,8 @@ async def _execute_move(job_id: int) -> None:
             "external_id": dashboard.get("external_id", ""),
         }
         ctx = {"used": used, "ul_name": snapshot["ul_name"], "dl_name": snapshot["dl_name"],
-               "eth_ports": onu_type.eth_ports if onu_type else 1, "type_unknown": onu_type is None}
+               "eth_ports": onu_type.eth_ports if onu_type else 1, "type_unknown": onu_type is None,
+               "skip_dl_limit": not bool(snapshot["dl_name"])}
         target_plan = V.plan_register(target, params, ctx)
 
     same_olt = source.id == target.id
@@ -183,10 +200,7 @@ async def _execute_move(job_id: int) -> None:
     async def check_target(cli):
         await V.verify_speed_profiles(cli, target, snapshot["ul_name"], snapshot["dl_name"])
         result = await cli.run(f"show gpon onu by sn {job.sn}", overall=20, idle=10)
-        if result.error or not result.complete:
-            raise V.PlanError("Could not verify the destination OLT for duplicate ONU serials.")
-        if re.search(r"gpon[-_]onu[-_]\d+/\d+/\d+:\d+", result.text):
-            raise V.PlanError(f"ONU {job.sn} is already registered on the destination OLT.")
+        _verify_sn_available(result, job.sn)
         state = await cli.run(f"show gpon onu state {V._olt_if(target, job.target_slot, job.target_pon)}",
                               overall=60, idle=20)
         if state.error or not state.complete:
@@ -222,6 +236,7 @@ async def _execute_move(job_id: int) -> None:
             "used": source_port_used | set(range(1, job.source_onu_number)),
             "ul_name": snapshot["ul_name"], "dl_name": snapshot["dl_name"],
             "eth_ports": onu_type.eth_ports if onu_type else 1, "type_unknown": onu_type is None,
+            "skip_dl_limit": not bool(snapshot["dl_name"]),
         }
         restore = V.plan_register(source, restore_params, restore_ctx)
         restored = await V.run_plan(source_conn, restore.commands, restore.rollback)
@@ -244,6 +259,7 @@ async def _execute_move(job_id: int) -> None:
                 "used": source_port_used | set(range(1, job.source_onu_number)),
                 "ul_name": snapshot["ul_name"], "dl_name": snapshot["dl_name"],
                 "eth_ports": onu_type.eth_ports if onu_type else 1, "type_unknown": onu_type is None,
+                "skip_dl_limit": not bool(snapshot["dl_name"]),
             }
             restore = V.plan_register(source, restore_params, restore_ctx)
             restored = await V.run_plan(source_conn, restore.commands, restore.rollback)

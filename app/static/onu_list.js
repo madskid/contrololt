@@ -1,6 +1,6 @@
 // Configured & Diagnostics pages: full filters, server-side pagination, CSV export, and live updates.
 const DIAG = window.LIST_MODE === "diag";
-const S = {page: 1, perPage: 50, status: new Set(), signal: new Set(), ponType: ""};
+const S = {page: 1, perPage: 50, status: new Set(), signal: new Set(), ponType: "", sortBy: "", sortDir: "asc"};
 const STATUS_BTNS = [["online", "Online", "#16a34a"], ["power_fail", "Power fail", "#d97706"], ["los", "LOS", "#dc2626"],
                      ["offline", "Offline", "#8b93a5"], ["unknown", "Unknown", "#7c8aa5"]];
 const SIG_BTNS = [["good", "▂▄▆ Good", "#16a34a"], ["warn", "▂▄ Warning", "#d97706"], ["crit", "▂ Critical", "#dc2626"]];
@@ -8,7 +8,8 @@ const sel = (id, label) => `<label>${label}<select id="${id}"></select></label>`
 let pages = 1;
 let liveRefreshTimer = null;
 let liveRefreshInProgress = false;
-const listedRx = (status, value) => DIAG ? (status === "power_fail" ? null : value) : opticalValue(status, value);
+const listedRx = (status, value) => DIAG && (status === "los" || status === "power_fail")
+  ? null : opticalValue(status, value);
 
 $("#filters").innerHTML = `<div class="filters">
   <label class="wide">Search<input id="f-q" placeholder="SN, MAC, name, address, contact, PPPoE, external ID"></label>
@@ -38,7 +39,18 @@ const COLS = DIAG ? [
   ["B/R", o => o.mode === "bridge" ? "Bridge" : (o.mode === "routing" || o.conn_type) ? "R" + (o.conn_type ? ": " + esc(o.conn_type.toUpperCase()) : "") : "—"],
   ["VLAN", o => o.vlan ?? "—"], ["Type", o => esc(o.onu_type)], ["Auth date", o => fmtDate(o.auth_date)],
 ];
-$("#onu-table thead").innerHTML = "<tr>" + COLS.map(c => `<th>${c[0]}</th>`).join("") + "</tr>";
+const SORT_COLUMNS = DIAG ? {Zone: "zone", Splitter: "splitter", ONU: "onu"} : {};
+function renderHeaders() {
+  $("#onu-table thead").innerHTML = "<tr>" + COLS.map(c => {
+    const key = SORT_COLUMNS[c[0]];
+    if (!key) return `<th>${c[0]}</th>`;
+    const active = S.sortBy === key;
+    const arrow = active ? (S.sortDir === "asc" ? "↑" : "↓") : "↕";
+    const ariaSort = active ? (S.sortDir === "asc" ? "ascending" : "descending") : "none";
+    return `<th class="sortable" data-sort="${key}" tabindex="0" aria-sort="${ariaSort}">${c[0]} <span aria-hidden="true">${arrow}</span></th>`;
+  }).join("") + "</tr>";
+}
+renderHeaders();
 
 function params(extra = {}) {
   const p = new URLSearchParams();
@@ -48,12 +60,16 @@ function params(extra = {}) {
   if (S.status.size) p.set("status", [...S.status].join(","));
   if (S.signal.size) p.set("signal", [...S.signal].join(","));
   if (S.ponType) p.set("pon_type", S.ponType);
+  if (DIAG && S.sortBy) {
+    p.set("sort_by", S.sortBy);
+    p.set("sort_dir", S.sortDir);
+  }
   if (DIAG) p.set("sort", "changed");
   Object.entries(extra).forEach(([k, v]) => p.set(k, v));
   return p;
 }
 function row(o) {
-  return `<tr data-id="${o.id}" data-warn="${o.rx_warn}" data-crit="${o.rx_crit}">` +
+  return `<tr data-id="${o.id}" data-olt="${o.olt_id}" data-olt-name="${esc(o.olt_name)}" data-warn="${o.rx_warn}" data-crit="${o.rx_crit}">` +
     COLS.map(c => `<td${c[2] ? ` class="${c[2]}"` : ""}>${c[1](o)}</td>`).join("") + "</tr>";
 }
 async function load() {
@@ -66,7 +82,7 @@ async function load() {
   $$(".pageinfo").forEach(e => e.textContent = `${S.page} / ${pages}`);
   $$(".prev").forEach(e => e.disabled = S.page <= 1); $$(".next").forEach(e => e.disabled = S.page >= pages);
   $("#f-export").href = "/api/onus-export?" + params();
-  if (DIAG && $("#f-olt").value) {
+  if (DIAG) {
     setTimeout(() => liveRefresh().catch(e => toast(e.message, true)), 0);
   }
 }
@@ -85,31 +101,68 @@ function applyFilters() {
 async function liveRefresh() {
   if (liveRefreshInProgress) return;
   const oltId = $("#f-olt").value;
-  if (!oltId) return load().catch(e => toast(e.message, true));
+  if (!oltId && !DIAG) return load().catch(e => toast(e.message, true));
+  const rows = $$("#onu-table tbody tr[data-id]");
+  if (!rows.length) return;
+  liveRefreshInProgress = true;
+  try {
+    if (!oltId) {
+      await liveRefreshDiagnosticPage(rows);
+      return;
+    }
+    await liveRefreshOlt(oltId, rows);
+  } finally {
+    liveRefreshInProgress = false;
+  }
+}
+
+async function liveRefreshOlt(oltId, rows) {
   const slot = $("#f-slot").value;
   const pon = $("#f-pon").value;
   const p = new URLSearchParams({olt_id: oltId});
   if (slot) p.set("slot", slot);
   if (pon) p.set("pon", pon);
-  const rows = $$("#onu-table tbody tr[data-id]");
-  if (!rows.length) return;
   rows.forEach(tr => p.append("cli_ids", tr.dataset.id));
   if (DIAG) p.set("diagnostics", "true");
-  liveRefreshInProgress = true;
-  try {
-    const result = await api("/api/onus/live-refresh?" + p, {method: "POST"});
-    for (const c of result.changes || []) {
-      const tr = document.querySelector(`#onu-table tr[data-id="${c.id}"]`);
-      if (!tr) continue;
-      const w = +tr.dataset.warn, k = +tr.dataset.crit;
-      tr.querySelector(".st").innerHTML = badge(c.status);
-      const o = tr.querySelector(".rxo");
-      if (o) o.innerHTML = rxbar(listedRx(c.status, c.rx_power), w, k);
-      const l = tr.querySelector(".rxl");
-      if (l) l.innerHTML = rxbar(listedRx(c.status, c.olt_rx_power), w, k);
-    }
-  } finally {
-    liveRefreshInProgress = false;
+  const result = await api("/api/onus/live-refresh?" + p, {method: "POST"});
+  if (!result.queued) applyLiveChanges(result.changes || []);
+}
+
+async function liveRefreshDiagnosticPage(rows) {
+  const groups = new Map();
+  for (const tr of rows) {
+    const key = tr.dataset.olt;
+    if (!groups.has(key)) groups.set(key, {oltId: key, oltName: tr.dataset.oltName, rows: []});
+    groups.get(key).rows.push(tr);
+  }
+  const entries = [...groups.values()];
+  const errors = [];
+  for (let i = 0; i < entries.length; i += 4) {
+    const batch = await Promise.allSettled(entries.slice(i, i + 4).map(async group => {
+      const p = new URLSearchParams({olt_id: group.oltId, diagnostics: "true"});
+      group.rows.forEach(tr => p.append("cli_ids", tr.dataset.id));
+      const result = await api("/api/onus/live-refresh?" + p, {method: "POST"});
+      if (!result.queued) applyLiveChanges(result.changes || []);
+    }));
+    batch.forEach((result, index) => {
+      if (result.status === "rejected") {
+        errors.push(`${entries[i + index].oltName}: ${result.reason?.message || "live refresh failed"}`);
+      }
+    });
+  }
+  if (errors.length) throw new Error(errors.join("; "));
+}
+
+function applyLiveChanges(changes) {
+  for (const c of changes) {
+    const tr = document.querySelector(`#onu-table tr[data-id="${c.id}"]`);
+    if (!tr) continue;
+    const w = +tr.dataset.warn, k = +tr.dataset.crit;
+    tr.querySelector(".st").innerHTML = badge(c.status);
+    const o = tr.querySelector(".rxo");
+    if (o) o.innerHTML = rxbar(listedRx(c.status, c.rx_power), w, k);
+    const l = tr.querySelector(".rxl");
+    if (l) l.innerHTML = rxbar(listedRx(c.status, c.olt_rx_power), w, k);
   }
 }
 
@@ -118,7 +171,7 @@ function startLiveRefresh() {
   liveRefreshTimer = setInterval(() => {
     if (document.hidden) return;
     liveRefresh().catch(e => toast(e.message, true));
-  }, $("#f-slot").value && $("#f-pon").value ? 30000 : 60000);
+  }, DIAG || ($("#f-slot").value && $("#f-pon").value) ? 30000 : 60000);
 }
 document.addEventListener("visibilitychange", () => {
   if (DIAG && !document.hidden) liveRefresh().catch(e => toast(e.message, true));
@@ -165,6 +218,7 @@ $("#seg-pon-type").onclick = e => {
 };
 $("#f-reset").onclick = () => { $$("#filters input, #filters select").forEach(e => e.value = ""); S.status.clear(); S.signal.clear();
   S.ponType = ""; $$("#filters .seg button").forEach(b => b.classList.remove("on"));
+  S.sortBy = ""; S.sortDir = "asc"; renderHeaders();
   S.perPage = 50; $("#f-per-page").value = "50";
   $("#seg-pon-type button[data-pon='']").classList.add("on"); loadFilters().then(applyFilters); };
 $("#f-refresh").onclick = () => liveRefresh().catch(e => toast(e.message, true));
@@ -174,6 +228,24 @@ $$(".prev").forEach(b => b.onclick = () => {
 $$(".next").forEach(b => b.onclick = () => {
   if (S.page < pages) { S.page++; load().then(liveRefresh).catch(e => toast(e.message, true)); }
 });
+function sortColumn(key) {
+  if (S.sortBy === key) S.sortDir = S.sortDir === "asc" ? "desc" : "asc";
+  else { S.sortBy = key; S.sortDir = "asc"; }
+  S.page = 1;
+  renderHeaders();
+  load().catch(e => toast(e.message, true));
+}
+$("#onu-table thead").onclick = e => {
+  const header = e.target.closest("th[data-sort]");
+  if (header) sortColumn(header.dataset.sort);
+};
+$("#onu-table thead").onkeydown = e => {
+  const header = e.target.closest("th[data-sort]");
+  if (header && (e.key === "Enter" || e.key === " ")) {
+    e.preventDefault();
+    sortColumn(header.dataset.sort);
+  }
+};
 
 onEvent(m => {
   if (m.type === "onus") for (const c of m.changes) {
@@ -192,5 +264,5 @@ loadFilters().then(() => {
   return load();
 }).then(() => {
   startLiveRefresh();
-  if ($("#f-olt").value) return liveRefresh().catch(e => toast(e.message, true));
+  if (DIAG || $("#f-olt").value) return liveRefresh().catch(e => toast(e.message, true));
 }).catch(e => toast(e.message, true));

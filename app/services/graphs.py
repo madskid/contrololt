@@ -24,6 +24,12 @@ log = logging.getLogger("smartolt.graphs")
 IF_KEEP = re.compile(r"^(?:(?:gpon[-_]olt|x?gei|ge|fei|smartgroup)[-_]\S+|gpon_\d+/\d+/\d+)$", re.I)
 _PREV: dict[tuple, tuple] = {}     # (olt_id, ifname) -> (monotonic_ts, in_octets, out_octets)
 _PON_OPTICAL_LAST: dict[int, float] = {}
+_ONU_SIGNAL_LAST: dict[int, float] = {}
+ONU_SIGNAL_SAMPLE_INTERVAL = 300
+
+
+def _signal_sample_due(last_sample: float | None, now: float) -> bool:
+    return last_sample is None or now - last_sample >= ONU_SIGNAL_SAMPLE_INTERVAL
 
 
 def _average_pon_optics(readings: dict[tuple, dict[str, float]]) -> dict[tuple, dict[str, float]]:
@@ -37,6 +43,27 @@ def _average_pon_optics(readings: dict[tuple, dict[str, float]]) -> dict[tuple, 
         key: {metric: sum(values) / len(values) for metric, values in bucket.items() if values}
         for key, bucket in totals.items()
     }
+
+
+def _onu_signal_samples(
+    olt_id: int,
+    readings: dict[tuple, dict[str, float]],
+    onu_ids: dict[tuple, int],
+    sampled_at,
+) -> list[GraphSample]:
+    rows = []
+    for key, levels in readings.items():
+        onu_id = onu_ids.get(key)
+        if onu_id is None:
+            continue
+        for field, metric in (("onu_rx", "onu_rx"), ("olt_rx", "olt_rx")):
+            value = levels.get(field)
+            if value is not None:
+                rows.append(GraphSample(
+                    olt_id=olt_id, metric=metric, key=str(onu_id),
+                    ts=sampled_at, value=float(value),
+                ))
+    return rows
 
 
 def is_pon(name: str) -> bool:
@@ -105,23 +132,34 @@ async def sample_olt(olt_id: int) -> int:
             log.info("Optical graph for %s skipped: %s", olt_name, exc)
     optical_interval = max(settings.graph_interval, settings.poll_interval * max(1, settings.cli_rx_every))
     mono = time.monotonic()
-    if zte_conn is not None and mono - _PON_OPTICAL_LAST.get(olt_id, float("-inf")) >= optical_interval:
-        _PON_OPTICAL_LAST[olt_id] = mono
+    pon_optical_due = mono - _PON_OPTICAL_LAST.get(olt_id, float("-inf")) >= optical_interval
+    signal_sample_due = _signal_sample_due(_ONU_SIGNAL_LAST.get(olt_id), mono)
+    if zte_conn is not None and (pon_optical_due or signal_sample_due):
+        if pon_optical_due:
+            _PON_OPTICAL_LAST[olt_id] = mono
         try:
             async with SessionLocal() as s:
-                onu_keys = [tuple(row) for row in (await s.execute(
-                    select(ONU.shelf, ONU.slot, ONU.pon, ONU.onu_number)
+                online_onus = (await s.execute(
+                    select(ONU.id, ONU.shelf, ONU.slot, ONU.pon, ONU.onu_number)
                     .where(ONU.olt_id == olt_id, ONU.status == "online")
-                )).all()]
+                )).all()
+            onu_ids = {tuple(row[1:]): row[0] for row in online_onus}
+            onu_keys = list(onu_ids)
             readings = await zte.poll_cli_optics(zte_conn, onu_keys) if onu_keys else {}
-            for pon_key, levels in _average_pon_optics(readings).items():
-                for metric, value in levels.items():
-                    rows.append(GraphSample(
-                        olt_id=olt_id, metric=f"pon_{metric}",
-                        key=f"{pon_key[1]}/{pon_key[2]}", ts=now, value=value,
-                    ))
+            if pon_optical_due:
+                for pon_key, levels in _average_pon_optics(readings).items():
+                    for metric, value in levels.items():
+                        rows.append(GraphSample(
+                            olt_id=olt_id, metric=f"pon_{metric}",
+                            key=f"{pon_key[1]}/{pon_key[2]}", ts=now, value=value,
+                        ))
+            if signal_sample_due:
+                signal_sampled_at = utcnow()
+                rows.extend(_onu_signal_samples(olt_id, readings, onu_ids, signal_sampled_at))
+                if readings:
+                    _ONU_SIGNAL_LAST[olt_id] = mono
         except (zte.TelnetError, zte.BusyError, asyncio.TimeoutError, OSError, ValueError) as exc:
-            log.info("PON optical Tx graph for %s skipped: %s", olt_name, exc)
+            log.info("ONU signal/PON optical graph for %s skipped: %s", olt_name, exc)
     async with SessionLocal() as s:
         for slot, pon, avg in (await s.execute(
                 select(ONU.slot, ONU.pon, func.avg(ONU.rx_power))

@@ -1,4 +1,4 @@
-# ControlOLT Manager v1.5
+# ControlOLT Manager v1
 
 ControlOLT Manager is a web application for monitoring and managing ZTE Optical Line Terminals (OLTs), including the
 C300, C320, C600, C620, C650, and C680 families. It collects OLT and ONU information over SNMP and Telnet, synchronizes
@@ -27,9 +27,9 @@ are not used to run CLI actions. Reboot, rename, registration, deletion, enable/
 other optical metrics remain unavailable until verified against the device firmware. Other C-Data models and GPON
 firmware families require separate verification.
 
-This folder is a standalone installation package. It contains the application source, web assets, an example environment
-file, and runtime Python dependencies. It intentionally does not include databases, credentials, generated secrets,
-virtual environments, Docker files, or development tests.
+This folder is a standalone deployment package. It contains the application source, web assets, an example environment
+template, runtime Python dependencies, deployment files, documentation, and tests. It intentionally excludes real
+environment files, databases, credentials, generated secrets, and virtual environments.
 
 ## Screenshots
 
@@ -48,6 +48,7 @@ live scan results depend on the OLTs configured in your installation.
 - Register ONUs in bridge mode for PPPoE configured locally through the ONU web interface, or in routing mode with PPPoE credentials provisioned on the ONU.
 - Manually move a bridge ONU to another PON on the same OLT by scanning its newly detected PON in Unconfigured; cross-OLT moves require deleting the old registration first, then authorizing the ONU on the new OLT.
 - View traffic graphs per PON/uplink port, average optical Rx/Tx per PON interface, and ONU status; review an audit log of OLT changes. ZTE Tx averages are sampled from CLI attenuation data at the configured `CLI_RX_EVERY` cadence.
+- View ZTE ONU and OLT receive-power history with samples saved every five minutes and selectable 24-hour or seven-day ranges.
 - View ODB coverage points on a map, manage ODB coordinates, and import ODB CSV data
   (`Name`, `Zone` optional, `Latitude`, `Longitude`) from Settings > ODB.
 - Manage administrator, read-only, and OLT-limited accounts. Read-only users can view Configured and Diagnostics.
@@ -69,8 +70,10 @@ the Audit log.
 When an ONU SN found in **Unconfigured** is already registered, an administrator can move its configuration to another
 PON on the same OLT. The move begins after confirmation and runs through the application worker when
 `RUN_WORKERS=true`, or the separate `python -m app.worker` process when `RUN_WORKERS=false`. OLT writes must be enabled.
+The page shows source-config capture progress, closes the dialog after the move job is accepted, hides its destination from Unconfigured while the job is scheduled or running, and reports the result in the background; a scheduled or running job must not be retried.
 The implementation supports standard bridge ONUs only; OLT-routed PPPoE is rejected because its password is not stored
-for safe reprovisioning, and custom per-port VLAN settings are not copied. The worker verifies the destination
+for safe reprovisioning, and custom per-port VLAN settings are not copied. If the source has no downstream GEM traffic
+limit, the move preserves that absence rather than inventing a download profile. The worker verifies the destination
 registration. For an ONU detected on a different OLT, automatic cross-OLT moves are not supported: use **Delete on old
 OLT first**, then scan and authorize the ONU on the new OLT. Cross-OLT move requests are also rejected by the API.
 ONU replacement is also an administrator-only, manually confirmed action from the configured ONU detail page. It is

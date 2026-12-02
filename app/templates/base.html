@@ -3,12 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{% block title %}contrololt{% endblock %}</title>
-<link rel="stylesheet" href="/static/app.css?v=20261202-contrololt-brand1">
+<title>{% block title %}ControlOLT{% endblock %}</title>
+<link rel="stylesheet" href="/static/app.css?v=20261203-contrololt-brand1">
 </head>
 <body>
 <header class="top" id="site-header">
-  <a class="brand" href="/configured" aria-label="contrololt home">contrololt</a>
+  <a class="brand" href="/configured" aria-label="ControlOLT home"><span class="brand-wordmark">Control<span>OLT</span></span></a>
   <button id="mobile-nav-toggle" class="mobile-nav-toggle" type="button" aria-expanded="false" aria-controls="site-menu" aria-label="Open navigation menu">☰</button>
   <div id="site-menu" class="top-menu">
   <nav>
@@ -39,11 +39,11 @@
   </div>
 </header>
 <main>{% block content %}{% endblock %}</main>
-<footer class="foot">contrololt v1.5</footer>
+<footer class="foot">ControlOLT v1</footer>
 <dialog id="plan-dialog"></dialog>
 <div id="toast"></div>
-<script src="/static/app.js?v=20261123-responsive-nav1"></script>
-<script src="/static/plan.js?v=20261108-2"></script>
+<script src="/static/app.js?v=20261123-api-errors1"></script>
+<script src="/static/plan.js?v=20261123-action-errors1"></script>
 <script>window.USER_ROLE = {{ user_role|tojson }}; window.CURRENT_USER = {{ user|tojson }};</script>
 {% block scripts %}{% endblock %}
 </body>

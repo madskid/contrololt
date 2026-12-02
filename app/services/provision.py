@@ -196,14 +196,40 @@ def bridge_mode_cleanup(config: str) -> list[str]:
     return list(dict.fromkeys(cleanup))
 
 
+def pppoe_vlan_profile_name(vlan: int, prof: zte.Profile, override: str | None = None) -> str:
+    if override:
+        return ident(override, "PPPoE VLAN profile")
+    return f"VLAN-{vlan}" if not prof.vport_if else prof.pppoe_vlan_profile
+
+
+def pppoe_vlan_profile_for_vlan(config: str, vlan: int) -> str:
+    matches = {
+        ident(match.group(1), "PPPoE VLAN profile")
+        for line in config.splitlines()
+        if (match := re.fullmatch(
+            r"\s*onu profile vlan ([\w.\-]{1,40}) tag-mode tag cvlan (\d{1,4}) pri \d+\s*",
+            line, re.I,
+        )) and int(match.group(2)) == vlan
+    }
+    if not matches:
+        raise PlanError(
+            f"No OLT VLAN profile maps to VLAN {vlan}; create or configure the matching ONU VLAN profile first."
+        )
+    if len(matches) > 1:
+        raise PlanError(
+            f"Multiple OLT VLAN profiles map to VLAN {vlan}; configure an unambiguous profile before registering."
+        )
+    return matches.pop()
+
+
 def routing_lines(vlan: int, user: str, pw: str, prof: zte.Profile | None = None,
-                  svc: str = "ServiceName") -> list[str]:
+                  svc: str = "ServiceName", vlan_profile: str | None = None) -> list[str]:
     """Pola PPPoE (OMCI) persis seperti ONU routing di config OLT Anda."""
     prof = prof or zte.PROFILES["legacy"]
     if prof.reg_routing_service and prof.reg_pppoe_wan:
         lines = [prof.reg_routing_service.format(svc=svc, vlan=vlan),
                  prof.reg_pppoe_wan.format(user=user, pw=pw, vlan=vlan,
-                                           vlan_profile=prof.pppoe_vlan_profile)]
+                                           vlan_profile=pppoe_vlan_profile_name(vlan, prof, vlan_profile))]
         if prof.reg_pppoe_service:
             lines.append(prof.reg_pppoe_service)
         return lines
@@ -218,7 +244,8 @@ def routing_lines(vlan: int, user: str, pw: str, prof: zte.Profile | None = None
             f"vlan-filter iphost 1 {priority_keyword} 0 {vlan_keyword} {vlan}"]
 
 
-def plan_routing_vlan_update(olt, onu, vlan: int, interface_config: str, mng_config: str) -> Plan:
+def plan_routing_vlan_update(olt, onu, vlan: int, interface_config: str, mng_config: str,
+                             vlan_profile: str | None = None) -> Plan:
     """Build a VLAN-only update from the ONU's live routing configuration."""
     prof = _prof(olt)
     n_if = _onu_if(olt, onu)
@@ -234,7 +261,7 @@ def plan_routing_vlan_update(olt, onu, vlan: int, interface_config: str, mng_con
         services = [line for line in mng_lines if re.fullmatch(
             r"service (\S+) gemport 1 vlan \d+", line, re.I)]
         wan_lines = [line for line in mng_lines if re.fullmatch(
-            r"wan-ip 1 mode pppoe username \S+ password \S+ vlan-profile VLAN-\d+", line, re.I)]
+            r"wan-ip 1 mode pppoe username \S+ password \S+ vlan-profile VLAN-\d+(?: host \d+)?", line, re.I)]
         if len(services) != 1:
             raise PlanError("Could not identify the ONU's routing service; use the full ONU mode update instead.")
         if len(wan_lines) != 1:
@@ -242,7 +269,7 @@ def plan_routing_vlan_update(olt, onu, vlan: int, interface_config: str, mng_con
 
         service_match = re.fullmatch(r"service (\S+) gemport 1 vlan \d+", services[0], re.I)
         wan_match = re.fullmatch(
-            r"wan-ip 1 mode pppoe username (\S+) password (\S+) vlan-profile VLAN-\d+",
+            r"wan-ip 1 mode pppoe username (\S+) password (\S+) vlan-profile VLAN-\d+(?: host \d+)?",
             wan_lines[0], re.I,
         )
         svc, user, password = service_match.group(1), wan_match.group(1), wan_match.group(2)
@@ -259,8 +286,8 @@ def plan_routing_vlan_update(olt, onu, vlan: int, interface_config: str, mng_con
             f"pon-onu-mng {n_if}",
             prof.reg_routing_service.format(svc=svc, vlan=vlan),
             prof.reg_pppoe_wan.format(user=user, pw=password, vlan=vlan,
-                                      vlan_profile=prof.pppoe_vlan_profile),
-            prof.reg_pppoe_service,
+                                      vlan_profile=pppoe_vlan_profile_name(vlan, prof, vlan_profile)),
+            *([prof.reg_pppoe_service] if prof.reg_pppoe_service else []),
             prof.reg_veip_bridge,
             "exit",
         ]
@@ -357,7 +384,8 @@ def plan_register(olt, p: dict, ctx: dict) -> Plan:
         raise PlanError("Mode must be bridge, onu_pppoe, or routing")
     svc = ident(p.get("service") or "INT", "Service name")
     ul, dl = ctx.get("ul_name"), ctx.get("dl_name")
-    if not ul or not dl:
+    skip_dl_limit = bool(ctx.get("skip_dl_limit"))
+    if not ul or (not dl and not skip_dl_limit):
         raise PlanError("Select download and upload speed profiles")
     if ctx.get("sn_exists"):
         raise PlanError(f"SN {sn} is already registered in the dashboard ({ctx['sn_exists']})")
@@ -372,7 +400,7 @@ def plan_register(olt, p: dict, ctx: dict) -> Plan:
     onu_cfg.append(prof.reg_gemport.format(svc=svc))
     if mode == "onu_pppoe":
         onu_cfg.append(prof.reg_encrypt)
-    if prof.reg_dl_limit:
+    if prof.reg_dl_limit and dl:
         onu_cfg.append(prof.reg_dl_limit.format(ul=ul, dl=dl))
     if prof.reg_hybrid:
         onu_cfg.append(prof.reg_hybrid)
@@ -392,7 +420,9 @@ def plan_register(olt, p: dict, ctx: dict) -> Plan:
         cmds.append("exit")
     cmds.append(f"pon-onu-mng {n_if}")
     warns = []
-    warns.append(f"Upload profile '{ul}' and download profile '{dl}' must exist on the OLT; this is checked automatically before sending commands.")
+    warns.append(f"Upload profile '{ul}' must exist on the OLT; this is checked automatically before sending commands.")
+    if dl:
+        warns.append(f"Download profile '{dl}' must exist on the OLT; this is checked automatically before sending commands.")
     if prof.vport_if and not prof.reg_dl_limit:
         warns.append(f"C6xx style: download limit ({dl}) is not sent because the command is not documented for C600; "
                      "only the upload profile (tcont) is applied. Set 'reg_dl_limit' in data/profiles.json if your firmware supports it.")
@@ -404,7 +434,8 @@ def plan_register(olt, p: dict, ctx: dict) -> Plan:
     else:
         user, pw = pppoe_creds(p)
         if prof.reg_routing_service and prof.reg_pppoe_wan:
-            cmds += routing_lines(vlan, user, pw, prof=prof, svc=svc)
+            cmds += routing_lines(vlan, user, pw, prof=prof, svc=svc,
+                                  vlan_profile=ctx.get("pppoe_vlan_profile"))
         else:
             cmds += routing_lines(vlan, user, pw, prof=prof)
         warns.append("The routing template follows the PPPoE ONU example in your config; compare it with an existing routing ONU."
@@ -540,7 +571,8 @@ def plan_onu_mode(olt, onu, p, ctx) -> Plan:
     user = ""
     if mode == "routing":
         user, pw = pppoe_creds(p)
-        cmds += routing_lines(vlan, user, pw, prof=prof, svc=svc)
+        cmds += routing_lines(vlan, user, pw, prof=prof, svc=svc,
+                              vlan_profile=ctx.get("pppoe_vlan_profile"))
     else:
         cmds += bridge_lines(svc, vlan, ctx.get("eth_ports"), prof)
     cmds.append("exit")
@@ -557,7 +589,8 @@ def plan_pppoe_credentials(olt, onu, p, ctx) -> Plan:
     prof = _prof(olt)
     if prof.reg_pppoe_wan:
         command = prof.reg_pppoe_wan.format(
-            user=user, pw=pw, vlan=onu.vlan, vlan_profile=prof.pppoe_vlan_profile)
+            user=user, pw=pw, vlan=onu.vlan,
+            vlan_profile=pppoe_vlan_profile_name(onu.vlan, prof, ctx.get("pppoe_vlan_profile")))
     else:
         command = f"pppoe 1 nat enable user {user} password {pw}"
     return _onu_plan("pppoe_credentials", "Update PPPoE credentials", onu, olt,
@@ -572,7 +605,7 @@ def plan_apply_speed(olt, onu, p, ctx) -> Plan:
     cmds = [f"interface {_onu_if(olt, onu)}", f"tcont 1 profile {ctx['ul_name']}"]
     warns = ["The profiles must already exist on the OLT (use 'Push to OLT' in Speed profiles if needed)."]
     if prof.reg_dl_limit:
-        cmds.append(prof.reg_dl_limit.format(dl=ctx["dl_name"]))
+        cmds.append(prof.reg_dl_limit.format(ul=ctx["ul_name"], dl=ctx["dl_name"]))
     else:
         warns.append("C6xx style: the download limit is not sent (the command is not documented for C600); only the upload profile is applied.")
     return _onu_plan("apply_speed", "Apply speed profile to OLT", onu, olt, cmds + ["exit"],
@@ -688,7 +721,7 @@ async def verify_speed_profiles(cli, olt, ul: str | None, dl: str | None) -> Non
         if not cmd or not name:
             continue
         r = await cli.run(cmd, overall=30, idle=10)
-        names = P.parse_profile_names(r.text) if not r.error else []
+        names = P.parse_profile_names(r.text) if not r.error and r.complete else []
         if names and name not in names:
             shown = ", ".join(names[:12]) + (" …" if len(names) > 12 else "")
             missing.append(f"{label} '{name}' (available on OLT: {shown})")
@@ -707,7 +740,8 @@ class ExecResult:
     replaced: tuple | None = None
 
 
-async def run_plan(conn, commands: list[str], rollback: list[str] | None = None, pre=None) -> ExecResult:
+async def run_plan(conn, commands: list[str], rollback: list[str] | None = None, pre=None,
+                   priority_pool: zte.PriorityPool | None = None) -> ExecResult:
     """Enter `configure terminal`, run commands one at a time, stop at the first error (then roll back
     if applicable), and ALWAYS exit with `end`. Try an alternative VLAN/filter keyword only if the OLT explicitly
     rejects the original. `pre(cli)` is a read-only check before changing configuration.
@@ -716,12 +750,19 @@ async def run_plan(conn, commands: list[str], rollback: list[str] | None = None,
     If that command is rejected (for example, the ONU number is already in use) or its result is uncertain
     (timeout), do not roll back, to avoid deleting an ONU that was not created by this operation."""
     log: list[dict] = []
-    async with zte.links.session(conn, wait=90) as cli:
+    session = (zte.links.priority_session(conn, pool=priority_pool, lane="config", wait=90)
+               if priority_pool else zte.links.session(conn, wait=90))
+    async with session as cli:
         last = {}
 
         async def step(cmd: str, rb: bool = False):
             r = await cli.run(cmd, overall=40, idle=20, confirm=True)
-            bad = r.error or not r.complete
+            bad = r.error or not r.complete or bool(re.search(
+                r"%\s*(?:error|code\s*\d+)|profile does not exist|"
+                r"invalid (?:input|command|parameter)|unknown command|incomplete command|"
+                r"ambiguous command|unrecognized command",
+                r.text, re.I,
+            ))
             last["r"] = r
             entry = {"cmd": mask(cmd), "output": mask(r.text)[:600], "error": bad, "rollback": rb}
             log.append(entry)
