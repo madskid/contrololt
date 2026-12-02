@@ -35,7 +35,7 @@ async def lifespan(app: FastAPI):
     await zte.links.close_all()
 
 
-app = FastAPI(title="ControlOLT", version="1.5", lifespan=lifespan)
+app = FastAPI(title="contrololt", version="1.5", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(BASE / "static")), name="static")
 app.include_router(api.router)
 app.include_router(api_master.router)
